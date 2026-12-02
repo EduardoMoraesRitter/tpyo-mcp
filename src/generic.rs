@@ -30,6 +30,70 @@ struct Live {
 }
 
 static CURRENT: Mutex<Option<Live>> = Mutex::new(None);
+
+/// A transcrição em segundo plano (uma de cada vez). Antes, `parar_audio` só respondia no fim
+/// da transcrição (10 a 20 min numa reunião de 1 h) e o servidor ficava parado (revisão 02/12/2026).
+struct Job {
+    name: String,
+    phase: String,
+    started: std::time::Instant,
+    result: Option<Result<String, String>>,
+}
+
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+
+fn set_phase(phase: &str) {
+    if let Ok(mut j) = JOB.lock()
+        && let Some(job) = j.as_mut()
+    {
+        job.phase = phase.to_string();
+    }
+}
+
+/// Corre `work` numa thread; o `estado` mostra a fase e, no fim, o resultado.
+/// Recusa se já houver uma a correr.
+pub fn run_in_background(name: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<(), String> {
+    let mut j = JOB.lock().map_err(|_| "estado da transcrição estragado".to_string())?;
+    if j.as_ref().is_some_and(|job| job.result.is_none()) {
+        return Err("Já há uma transcrição a correr: espere que acabe (veja estado).".into());
+    }
+    *j = Some(Job { name: name.to_string(), phase: "a começar".into(), started: std::time::Instant::now(), result: None });
+    drop(j);
+    std::thread::Builder::new()
+        .name("tpyo-mcp-transcricao".into())
+        .spawn(move || {
+            let r = work();
+            if let Ok(mut j) = JOB.lock()
+                && let Some(job) = j.as_mut()
+            {
+                job.phase = if r.is_ok() { "feita".into() } else { "falhou".into() };
+                job.result = Some(r);
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// O estado da transcrição, para a ferramenta `estado`.
+pub fn job_status() -> Value {
+    match JOB.lock().ok().as_deref().and_then(|j| j.as_ref()) {
+        None => json!({ "ativa": false }),
+        Some(j) => {
+            let mut v = json!({
+                "ativa": j.result.is_none(),
+                "gravacao": j.name,
+                "fase": j.phase,
+                "ha_segundos": j.started.elapsed().as_secs(),
+            });
+            match &j.result {
+                Some(Ok(txt)) => v["transcricao"] = json!(txt),
+                Some(Err(e)) => v["erro"] = json!(e),
+                None => {}
+            }
+            v
+        }
+    }
+}
 static LAST_WAV: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Nome do dono nas transcrições (`TPYO_MCP_NOME`, por omissão "Eu").
@@ -121,9 +185,11 @@ pub fn stop(p: &Paths, args: &Value) -> Result<String, String> {
     }
     let mut msg = format!("Gravação parada: {:.0} s, em {}.", done.secs, done.mix.display());
     if args.get("transcrever").and_then(Value::as_bool).unwrap_or(true) {
-        match process(p, &done, &samples) {
-            Ok(txt) => msg.push_str(&format!(" Transcrição com os nomes: {txt} (use ler_transcricao).")),
-            Err(e) => msg.push_str(&format!(" Não transcrevi: {e}. Pode tentar de novo com transcrever.")),
+        let name = done.mix.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let paths = p.clone();
+        match run_in_background(&name, move || process(&paths, &done, &samples)) {
+            Ok(()) => msg.push_str(" A transcrever com os nomes, em segundo plano: veja estado (campo transcricao); no fim, use ler_transcricao."),
+            Err(e) => msg.push_str(&format!(" Não comecei a transcrição: {e}")),
         }
     }
     Ok(msg)
@@ -185,8 +251,11 @@ pub fn transcribe(p: &Paths, args: &Value) -> Result<String, String> {
         })
         .collect();
     let done = Finished { mix: path.clone(), secs: 0.0, channels };
-    let txt = process(p, &done, &load_samples(&path))?;
-    Ok(format!("Transcrição: {txt} (use ler_transcricao)."))
+    let samples = load_samples(&path);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let paths = p.clone();
+    run_in_background(&name, move || process(&paths, &done, &samples))?;
+    Ok("A transcrever em segundo plano: veja estado (campo transcricao); no fim, use ler_transcricao.".into())
 }
 
 fn samples_path(mix: &Path) -> PathBuf {
@@ -256,53 +325,51 @@ fn diarize_room(p: &Paths, mic: &Path) -> Result<(Vec<Seg>, Option<String>), Str
     Ok((shifted, owner))
 }
 
-/// Transcreve a mistura, separa as vozes de cada canal, dá-lhes nome e grava o `.txt`.
+/// Um canal já separado por vozes: o `.wav` dele, os trechos e o nome de cada voz.
+struct Side {
+    wav: PathBuf,
+    segs: Vec<Seg>,
+    labels: std::collections::HashMap<String, String>,
+    room: bool,
+}
+
+/// Separa as vozes de cada canal, transcreve turno a turno, dá os nomes e grava o `.txt`.
 fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String, String> {
     std::fs::create_dir_all(&p.own).map_err(|e| e.to_string())?;
     let stem = done.mix.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "audio".into());
     let txt = free_path(&p.own, &stem, "txt");
-    let lines = crate::whisper::transcribe(&done.mix, &txt.with_extension(""))?;
     let channel = |s: Source| done.channels.iter().find(|c| c.source == s);
     let (mic, sys) = (channel(Source::Mic), channel(Source::System));
-    // Vozes por canal. Se a separação falhar, segue sem ela (só "Sala" / "Online").
+    set_phase("a separar as vozes");
     let mut notes = Vec::new();
-    let room = match mic {
-        Some(c) => match diarize_room(p, &c.wav) {
-            Ok((segs, owner)) => Some((label::label_room(&segs, owner.as_deref(), &owner_name()), segs)),
-            Err(e) => {
-                notes.push(format!("sem separação de vozes na sala ({e})"));
-                None
+    let mut sides = Vec::new();
+    if let Some(c) = mic {
+        match diarize_room(p, &c.wav) {
+            Ok((segs, owner)) => {
+                let labels = label::label_room(&segs, owner.as_deref(), &owner_name());
+                sides.push(Side { wav: c.wav.clone(), segs, labels, room: true });
             }
-        },
-        None => None,
-    };
-    let online = match sys {
-        Some(c) => match diarize::run(&c.wav) {
-            Ok(segs) => Some((label::label_online(&segs, samples), segs)),
-            Err(e) => {
-                notes.push(format!("sem separação de vozes online ({e})"));
-                None
+            Err(e) => notes.push(format!("sem separação de vozes na sala ({e})")),
+        }
+    }
+    if let Some(c) = sys {
+        match diarize::run(&c.wav) {
+            Ok(segs) => {
+                let labels = label::label_online(&segs, samples);
+                sides.push(Side { wav: c.wav.clone(), segs, labels, room: false });
             }
-        },
-        None => None,
+            Err(e) => notes.push(format!("sem separação de vozes online ({e})")),
+        }
+    }
+    let every_channel = !sides.is_empty() && sides.len() == mic.iter().count() + sys.iter().count();
+    let rows = if every_channel {
+        by_turns(&sides, samples)?
+    } else {
+        // Sem canais (ficheiro de fora) ou sem separação: o ficheiro inteiro, como antes.
+        whole_file(done, &txt, &sides, samples)?
     };
-    let who = |line: &crate::whisper::Line| -> String {
-        // De que canal veio a frase: o mais alto nesse intervalo.
-        let from_room = match (mic, sys) {
-            (Some(m), Some(s)) => energy_between(&m.energy, line.start, line.end) > energy_between(&s.energy, line.start, line.end),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        let (named, fallback) = if from_room { (&room, "Sala") } else { (&online, if mic.is_none() && sys.is_none() { "Pessoa" } else { "Online" }) };
-        let voice = named
-            .as_ref()
-            .and_then(|(labels, segs)| voice_at(segs, line.start, line.end).and_then(|v| labels.get(&v).cloned()));
-        // Online: o nome que a janela mostrou naquele momento manda (ver label::pick_online).
-        let voice = if from_room { voice } else { label::pick_online(voice, label::name_at(samples, line.start, line.end)) };
-        voice.unwrap_or_else(|| fallback.to_string())
-    };
-    let rows: Vec<(f64, String, String)> = lines.iter().map(|l| (l.start, who(l), l.text.clone())).collect();
-    let mut body = label::render(&rows);
+    set_phase("a escrever a transcrição");
+    let mut body = if rows.is_empty() { "(Não se ouviu fala nesta gravação.)\n".to_string() } else { label::render(&rows) };
     if !notes.is_empty() {
         body.push_str(&format!("\n(Nota: {}.)\n", notes.join("; ")));
     }
@@ -310,6 +377,69 @@ fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String,
     Ok(txt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
+/// Corta cada canal nos turnos de cada voz e transcreve-os todos numa chamada do Whisper.
+fn by_turns(sides: &[Side], samples: &[NameSample]) -> Result<Vec<(f64, String, String)>, String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "tpyo-mcp-turnos-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let mut files = Vec::new();
+        let mut meta: Vec<(f64, String)> = Vec::new();
+        for side in sides {
+            let audio = read_wav(&side.wav).ok_or("não consegui ler o canal gravado")?;
+            for t in label::turns(&side.segs, 1.0, 30.0) {
+                // 0,2 s de folga de cada lado, para não cortar a primeira e a última sílaba.
+                let a = (((t.start - 0.2).max(0.0)) * RATE as f64) as usize;
+                let b = (((t.end + 0.2) * RATE as f64) as usize).min(audio.len());
+                if b <= a {
+                    continue;
+                }
+                let f = tmp.join(format!("turno-{:05}.wav", files.len()));
+                write_wav(&f, &audio[a..b]).map_err(|e| e.to_string())?;
+                let voice = side.labels.get(&t.speaker).cloned();
+                let name = if side.room {
+                    voice.unwrap_or_else(|| "Sala".into())
+                } else {
+                    label::pick_online(voice, label::name_at(samples, t.start, t.end)).unwrap_or_else(|| "Online".into())
+                };
+                files.push(f);
+                meta.push((t.start, name));
+            }
+        }
+        set_phase(&format!("a transcrever a voz (Whisper), {} turnos", files.len()));
+        let texts = if files.is_empty() { Vec::new() } else { crate::whisper::transcribe_many(&files)? };
+        let mut rows: Vec<(f64, String, String)> =
+            meta.into_iter().zip(texts).filter(|(_, t)| !t.trim().is_empty()).map(|((at, who), text)| (at, who, text)).collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(rows)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+/// Reserva: o Whisper no ficheiro inteiro; cada frase leva o nome da voz que mais fala nela.
+fn whole_file(done: &Finished, txt: &Path, sides: &[Side], samples: &[NameSample]) -> Result<Vec<(f64, String, String)>, String> {
+    set_phase("a transcrever a voz (Whisper)");
+    let lines = crate::whisper::transcribe(&done.mix, &txt.with_extension(""))?;
+    let channel = |s: Source| done.channels.iter().find(|c| c.source == s);
+    let (mic, sys) = (channel(Source::Mic), channel(Source::System));
+    let side = |room: bool| sides.iter().find(|s| s.room == room);
+    let who = |line: &crate::whisper::Line| -> String {
+        let from_room = match (mic, sys) {
+            (Some(m), Some(s)) => energy_between(&m.energy, line.start, line.end) > energy_between(&s.energy, line.start, line.end),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let fallback = if from_room { "Sala" } else if mic.is_none() && sys.is_none() { "Pessoa" } else { "Online" };
+        let voice = side(from_room).and_then(|s| voice_at(&s.segs, line.start, line.end).and_then(|v| s.labels.get(&v).cloned()));
+        let voice = if from_room { voice } else { label::pick_online(voice, label::name_at(samples, line.start, line.end)) };
+        voice.unwrap_or_else(|| fallback.to_string())
+    };
+    Ok(lines.iter().map(|l| (l.start, who(l), l.text.clone())).collect())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +472,22 @@ mod tests {
         write_wav(&w, &[1, -2, 300]).unwrap();
         assert_eq!(read_wav(&w), Some(vec![1, -2, 300]));
         assert_eq!(read_wav(&mp4), None, "não é .wav");
+
+        // Transcrição em segundo plano: responde logo, recusa uma segunda, e o estado mostra o fim.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        run_in_background("teste.wav", move || {
+            let _ = rx.recv();
+            Ok("teste.txt".into())
+        })
+        .unwrap();
+        assert_eq!(job_status()["ativa"], true);
+        assert!(run_in_background("outra.wav", || Ok(String::new())).unwrap_err().contains("Já há"));
+        tx.send(()).unwrap();
+        let t0 = std::time::Instant::now();
+        while job_status()["ativa"] == true && t0.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let s = job_status();
+        assert_eq!((s["ativa"].clone(), s["transcricao"].clone(), s["fase"].clone()), (json!(false), json!("teste.txt"), json!("feita")));
     }
 }

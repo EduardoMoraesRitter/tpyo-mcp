@@ -1,0 +1,179 @@
+﻿<#
+.SYNOPSIS
+  Teste integral do tpyo-mcp: fala com o servidor pelo protocolo MCP (como o Claude) e passa
+  por gravar, parar, transcrever em segundo plano, separar vozes e dar nomes.
+
+.DESCRIPTION
+  Corre num PC SEM o Tpyo (simula o PC de um colega). Tudo vai para uma pasta temporária,
+  apagada no fim (use -Manter para a guardar).
+
+  Sem som (padrão): grava 6 s do som do PC sem microfone, e monta uma "reunião" com duas vozes
+  sintéticas do Windows (Maria e David) para provar a separação de vozes e os nomes.
+  Com -ComSom: toca a reunião sintética nas colunas enquanto grava (prova a captura real).
+  Só use -ComSom quando puder tocar som (não numa chamada).
+
+  Compatível com o Windows PowerShell 5.1:  powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1
+#>
+param(
+    [string]$Exe = "",
+    [switch]$ComSom,
+    [switch]$Manter
+)
+$ErrorActionPreference = 'Stop'
+if (-not $Exe) {
+    $cands = @("$PSScriptRoot\..\target\release\tpyo-mcp.exe", "$env:CARGO_TARGET_DIR\release\tpyo-mcp.exe")
+    $Exe = ($cands | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1)
+}
+if (-not $Exe -or -not (Test-Path $Exe)) { throw "Não achei o tpyo-mcp.exe. Passe -Exe <caminho>." }
+
+$tmp = Join-Path $env:TEMP ("tpyo-mcp-integral-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$results = New-Object System.Collections.ArrayList
+function Check([string]$step, [bool]$ok, [string]$detail) {
+    [void]$results.Add([pscustomobject]@{ Passo = $step; Resultado = $(if ($ok) { 'OK' } else { 'FALHOU' }); Detalhe = $detail })
+    Write-Host ("[{0}] {1}  {2}" -f $(if ($ok) { 'OK' } else { 'FALHOU' }), $step, $detail)
+}
+
+# --- voz sintética do Windows para .wav 16 kHz mono ---------------------------------------
+Add-Type -AssemblyName System.Speech
+function Say([string]$voice, [string]$text, [string]$path) {
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $s.SelectVoice($voice)
+    $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+    $s.SetOutputToWaveFile($path, $fmt)
+    $s.Speak($text)
+    $s.Dispose()
+}
+function Pcm([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    for ($i = 12; $i -lt $b.Length - 8; $i++) {
+        if ($b[$i] -eq 0x64 -and $b[$i+1] -eq 0x61 -and $b[$i+2] -eq 0x74 -and $b[$i+3] -eq 0x61) {
+            $len = [BitConverter]::ToInt32($b, $i + 4); return $b[($i + 8)..([Math]::Min($b.Length, $i + 8 + $len) - 1)]
+        }
+    }
+    throw "sem bloco data em $path"
+}
+function WriteWav([string]$path, [byte[]]$data) {
+    $h = New-Object byte[] 44
+    [Text.Encoding]::ASCII.GetBytes('RIFF').CopyTo($h, 0); [BitConverter]::GetBytes([uint32](36 + $data.Length)).CopyTo($h, 4)
+    [Text.Encoding]::ASCII.GetBytes('WAVEfmt ').CopyTo($h, 8); [BitConverter]::GetBytes([uint32]16).CopyTo($h, 16)
+    [BitConverter]::GetBytes([uint16]1).CopyTo($h, 20); [BitConverter]::GetBytes([uint16]1).CopyTo($h, 22)
+    [BitConverter]::GetBytes([uint32]16000).CopyTo($h, 24); [BitConverter]::GetBytes([uint32]32000).CopyTo($h, 28)
+    [BitConverter]::GetBytes([uint16]2).CopyTo($h, 32); [BitConverter]::GetBytes([uint16]16).CopyTo($h, 34)
+    [Text.Encoding]::ASCII.GetBytes('data').CopyTo($h, 36); [BitConverter]::GetBytes([uint32]$data.Length).CopyTo($h, 40)
+    [IO.File]::WriteAllBytes($path, $h + $data)
+}
+
+# --- cliente MCP por stdio ---------------------------------------------------------------
+$psi = New-Object System.Diagnostics.ProcessStartInfo $Exe
+$psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+$psi.EnvironmentVariables['TPYO_MCP_DIR'] = $tmp
+$psi.EnvironmentVariables['TPYO_EXE'] = 'C:\nao\existe\tpyo.exe'
+$psi.EnvironmentVariables['TPYO_MCP_LANG'] = 'pt'
+$psi.EnvironmentVariables['TPYO_MCP_NOME'] = 'Dono'
+$proc = [System.Diagnostics.Process]::Start($psi)
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$stdin = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8); $stdin.AutoFlush = $true
+$errTask = $proc.StandardError.ReadToEndAsync()
+$script:id = 0
+function Rpc([string]$method, $params) {
+    $script:id++
+    $req = @{ jsonrpc = '2.0'; id = $script:id; method = $method }
+    if ($null -ne $params) { $req.params = $params }
+    $stdin.WriteLine(($req | ConvertTo-Json -Depth 6 -Compress))
+    return ($proc.StandardOutput.ReadLine() | ConvertFrom-Json)
+}
+function Tool([string]$name, $arguments) {
+    if ($null -eq $arguments) { $arguments = @{} }
+    $r = Rpc 'tools/call' @{ name = $name; arguments = $arguments }
+    if ($r.error) { return [pscustomobject]@{ Error = $true; Text = $r.error.message } }
+    return [pscustomobject]@{ Error = [bool]$r.result.isError; Text = [string]$r.result.content[0].text }
+}
+function WaitTranscription([int]$maxSec) {
+    $t0 = Get-Date
+    while (((Get-Date) - $t0).TotalSeconds -lt $maxSec) {
+        $st = (Tool 'estado').Text | ConvertFrom-Json
+        if (-not $st.transcricao.ativa) { return $st.transcricao }
+        Start-Sleep -Seconds 3
+    }
+    return $null
+}
+
+try {
+    # 1-3: protocolo e estado sem o Tpyo
+    $init = Rpc 'initialize' @{ protocolVersion = '2025-06-18' }
+    Check '1. initialize' ($init.result.serverInfo.name -eq 'tpyo-mcp') ("versão " + $init.result.serverInfo.version)
+    $names = (Rpc 'tools/list' $null).result.tools | ForEach-Object { $_.name }
+    $need = 'gravar_audio', 'parar_audio', 'registar_minha_voz', 'transcrever', 'estado', 'ler_transcricao'
+    Check '2. ferramentas' (@($need | Where-Object { $names -notcontains $_ }).Count -eq 0) ("$($names.Count) ferramentas")
+    $st = (Tool 'estado').Text | ConvertFrom-Json
+    Check '3. estado sem o Tpyo' (-not $st.tpyo_instalado) ("janela da reunião aberta: " + $st.janela_da_reuniao_aberta)
+
+    # 4-5: recusas
+    Check '4. ferramenta do Tpyo recusa sem ele' ((Tool 'gravar_tela' @{ confirmar = $true }).Text -match 'precisa do Tpyo') ''
+    Check '5. gravar sem confirmar recusa' ((Tool 'gravar_audio' @{}).Text -match 'confirmar=true') ''
+
+    # Reunião sintética: Maria (Ana) — David (Bruno) — Maria (Ana)
+    Say 'Microsoft Maria Desktop' 'Bom dia a todos. Hoje vamos rever o relatório de vendas do trimestre e os prazos do projeto.' "$tmp\a1.wav"
+    Say 'Microsoft David Desktop' 'Eu revi os números ontem e o contrato do cliente precisa de ser assinado antes de sexta-feira.' "$tmp\b1.wav"
+    Say 'Microsoft Maria Desktop' 'Combinado. Eu envio a nova versão da proposta ainda hoje à tarde.' "$tmp\a2.wav"
+    $sil = New-Object byte[] 32000
+    $parts = @((Pcm "$tmp\a1.wav"), $sil, (Pcm "$tmp\b1.wav"), $sil, (Pcm "$tmp\a2.wav"))
+    $all = New-Object System.Collections.Generic.List[byte]; foreach ($x in $parts) { $all.AddRange([byte[]]$x) }
+    $durs = $parts | ForEach-Object { $_.Length / 32000.0 }
+    WriteWav "$tmp\sintetica.wav" $all.ToArray()
+
+    # 6-8: gravar o som do PC (sem microfone), parar já, transcrição em segundo plano
+    $r = Tool 'gravar_audio' @{ confirmar = $true; microfone = $false }
+    Check '6. gravar_audio (som do PC)' (-not $r.Error) $r.Text
+    if ($ComSom) { (New-Object System.Media.SoundPlayer "$tmp\sintetica.wav").PlaySync() } else { Start-Sleep -Seconds 6 }
+    $st = (Tool 'estado').Text | ConvertFrom-Json
+    Check '7. estado a gravar' ([bool]$st.gravacao_do_audio_mcp.ativo) ("há " + $st.gravacao_do_audio_mcp.ha_segundos + " s")
+    $t0 = Get-Date; $r = Tool 'parar_audio' @{}; $secs = [int]((Get-Date) - $t0).TotalSeconds
+    Check '8. parar_audio responde logo' ((-not $r.Error) -and $secs -lt 15 -and $r.Text -match 'segundo plano') "$secs s"
+    $job = WaitTranscription 900
+    $txt1 = if ($job -and $job.transcricao) { Join-Path $tmp $job.transcricao } else { '' }
+    Check '9. transcrição da gravação acabou' ($job -and -not $job.erro -and (Test-Path $txt1)) ("fase: " + $job.fase + $(if ($job.erro) { "; erro: " + $job.erro } else { '' }))
+    if ($ComSom -and (Test-Path $txt1)) {
+        $t = Get-Content $txt1 -Raw
+        Check '9b. a captura ouviu a reunião tocada' ($t -match 'relat|vendas|proposta|contrato|sexta') ''
+    }
+
+    # 10-12: duas vozes + nomes da "janela" (inventados) -> Ana, Bruno, Ana
+    $a1 = $durs[0]; $b0 = $a1 + $durs[1]; $b1 = $b0 + $durs[2]; $c0 = $b1 + $durs[3]; $c1 = $c0 + $durs[4]
+    $samples = @(); for ($t = 0.4; $t -lt $c1; $t += 0.8) {
+        $n = @(); if ($t -lt $a1 -or $t -ge $c0) { $n = @('Ana') } elseif ($t -ge $b0 -and $t -lt $b1) { $n = @('Bruno') }
+        $samples += @{ t = [math]::Round($t, 1); nomes = $n }
+    }
+    Copy-Item "$tmp\sintetica.wav" "$tmp\Reuniao sintetica.wav"; Copy-Item "$tmp\sintetica.wav" "$tmp\Reuniao sintetica.sistema.wav"
+    [IO.File]::WriteAllText("$tmp\Reuniao sintetica.nomes.json", (ConvertTo-Json -InputObject $samples -Depth 4 -Compress))
+    $r = Tool 'transcrever' @{ caminho = "$tmp\Reuniao sintetica.wav" }
+    Check '10. transcrever (duas vozes) começa' (-not $r.Error) ''
+    $job = WaitTranscription 900
+    Check '11. transcrição acabou' ($job -and -not $job.erro) ("fase: " + $job.fase + $(if ($job.erro) { "; erro: " + $job.erro } else { '' }))
+    $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
+    $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
+    Check '12. nomes por ordem: Ana, Bruno, Ana' (($who -join ',') -eq 'Ana,Bruno,Ana') ($who -join ', ')
+
+    # 13: a separação pelo timbre sozinha (sem nomes) também distingue as duas vozes
+    Remove-Item "$tmp\Reuniao sintetica.nomes.json"
+    $r = Tool 'transcrever' @{ caminho = "$tmp\Reuniao sintetica.wav" }
+    $job = WaitTranscription 900
+    $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
+    $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
+    Check '13. só pelo timbre: duas vozes diferentes' ((@($who | Select-Object -Unique).Count -eq 2) -and $who[0] -eq $who[2] -and $who[0] -ne $who[1]) ($who -join ', ')
+
+    $list = (Tool 'listar_reunioes' @{ limite = 10 }).Text | ConvertFrom-Json
+    Check '14. listar_reunioes' ($list.reunioes.Count -ge 2) ("$($list.reunioes.Count) transcrições")
+}
+finally {
+    try { $stdin.Close(); $proc.WaitForExit(10000) | Out-Null } catch {}
+    if (-not $proc.HasExited) { $proc.Kill() }
+    if ($Manter) { Write-Host "Ficheiros em $tmp" } else { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+}
+$fail = @($results | Where-Object { $_.Resultado -ne 'OK' }).Count
+Write-Host ""
+$results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+Write-Host ("{0} de {1} passos OK" -f ($results.Count - $fail), $results.Count)
+exit $fail

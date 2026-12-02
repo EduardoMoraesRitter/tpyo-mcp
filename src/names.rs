@@ -306,7 +306,7 @@ impl Reader {
     fn read(&self) -> (Option<App>, Vec<Participant>) {
         let start = Instant::now();
         let mut by_app: HashMap<App, Vec<Participant>> = HashMap::new();
-        for w in meeting_windows() {
+        for w in only_meetings(meeting_windows()) {
             if start.elapsed() > READ_BUDGET {
                 break;
             }
@@ -434,6 +434,20 @@ fn classify(exe: &str, class: &str, title: &str) -> Option<App> {
         }
         _ => None,
     }
+}
+
+/// Se há alguma janela que parece a reunião, só essas: a janela principal do chat do Teams é
+/// enorme e não tem os riquadros (revisão de 02/12/2026). Sem nenhuma, ficam todas.
+fn only_meetings(mut ws: Vec<MeetingWindow>) -> Vec<MeetingWindow> {
+    if ws.iter().any(looks_like_meeting) {
+        ws.retain(looks_like_meeting);
+    }
+    ws
+}
+
+/// Há uma janela de reunião aberta (Teams, Zoom ou Meet)? Para o `estado`.
+pub fn meeting_open() -> bool {
+    meeting_windows().iter().any(looks_like_meeting)
 }
 
 fn looks_like_meeting(w: &MeetingWindow) -> bool {
@@ -923,6 +937,18 @@ pub fn watch(started: Instant, stop: Arc<AtomicBool>) -> std::thread::JoinHandle
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_a_meeting_window_the_chat_window_is_not_read() {
+        let w = |title: &str| MeetingWindow { hwnd: HWND::default(), class: "TeamsWebView".into(), title: title.into(), app: App::Teams, minimized: false };
+        let titles = |v: Vec<MeetingWindow>| v.into_iter().map(|w| w.title).collect::<Vec<_>>();
+        assert_eq!(
+            titles(only_meetings(vec![w("Chat | Microsoft Teams"), w("Reunião semanal | Microsoft Teams")])),
+            vec!["Reunião semanal | Microsoft Teams"],
+            "com a reunião aberta, o chat fica de fora"
+        );
+        assert_eq!(titles(only_meetings(vec![w("Chat | Microsoft Teams")])), vec!["Chat | Microsoft Teams"], "sem reunião, fica o que há");
+    }
 
     #[test]
     #[ignore = "lê as janelas reais; não precisa de reunião aberta"]

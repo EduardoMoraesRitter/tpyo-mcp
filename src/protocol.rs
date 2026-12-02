@@ -8,6 +8,9 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Trata uma linha. `None` para notificações (pedidos sem `id`), que não levam resposta.
 pub fn handle(line: &str, paths: &Paths) -> Option<String> {
+    // O Windows PowerShell 5.1 (e outros clientes no Windows) põe o BOM UTF-8 no início do
+    // primeiro pedido; sem isto, o `initialize` dava "JSON inválido" (teste integral, 02/12/2026).
+    let line = line.trim_start_matches('\u{feff}');
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => return Some(error(Value::Null, -32700, "JSON inválido").to_string()),
@@ -64,6 +67,8 @@ mod tests {
         let r = ask(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#);
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26", "devolve a versão do cliente");
         assert_eq!(r["result"]["serverInfo"]["name"], "tpyo-mcp");
+        let r = ask("\u{feff}{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}");
+        assert_eq!(r["id"], 9, "o BOM do PowerShell 5.1 no início não estraga o pedido");
 
         let r = ask(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();

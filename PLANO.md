@@ -49,6 +49,32 @@ Reunião híbrida (Eduardo, 02/12/2026: "tem pessoas na mesma sala e pessoas onl
 - [x] Testes com linhas do tempo falsas.
 - [ ] Teste numa reunião real do Teams com pessoas na sala e online (com o consentimento de quem participa).
 
+## Fase 3: correções da revisão feita no PC do colega (02/12/2026, feitas)
+
+Análise de cada ponto contra o código, antes de executar:
+
+| # | Ponto da revisão | Confere? | Prova no código | Correção |
+|---|---|---|---|---|
+| 1 | `curl.exe` falha na rede da empresa (`CRYPT_E_NO_REVOCATION_CHECK`) | Sim, e bloqueia toda a transcrição | `whisper.rs:64`, `diarize.rs:75`: `curl -fsSL` sem opção de revogação | `--ssl-revoke-best-effort` (recusa certificado revogado; só tolera o servidor de revogação calado) |
+| 2 | `estado` diz `janela_da_reuniao_aberta: false` sem o Tpyo | Sim | `tools.rs:198` lê `meeting.window`, que só o Tpyo escreve | Sem o Tpyo, perguntar ao `names.rs` se há janela de reunião |
+| 3 | Downloads sem verificação do conteúdo | Sim (só o tamanho do sherpa-onnx é conferido; o modelo usa `resolve/main`, que pode mudar) | `whisper.rs:29`, `diarize.rs:21` | SHA-256 fixo dos 5 ficheiros e o modelo num commit fixo do Hugging Face; ficheiro diferente é apagado e não corre |
+| 4 | Cópia do áudio em `C:\Users\Public` | Sim: essa pasta é legível por todas as contas do PC | `diarize.rs:160` tenta `%PUBLIC%` primeiro | Primeiro `%TEMP%` (com nome curto 8.3 se tiver acentos); `%PUBLIC%` só em último caso |
+| 5 | Janela errada do Teams | Em parte: a janela da reunião já vem primeiro (`names.rs:371`), mas se ela não mostrar riquadros, a janela principal do chat é lida a cada 0,8 s | `names.rs:309-324` | Se há janela que parece reunião, não ler as outras |
+| 6 | O servidor bloqueia durante a transcrição (10 a 20 min) | Sim, e o cliente MCP pode desistir por tempo | `generic.rs` `stop()` transcreve dentro do pedido | Transcrever numa thread; `parar_audio` responde já; `estado` mostra o progresso; `listar_reunioes` mostra quando acaba |
+| — | Sessão com a v0.2.1 | Não é código | Processos abertos antes da troca | Abrir sessão nova no Claude do PC do colega |
+
+- [x] 1. `--ssl-revoke-best-effort` em `fetch.rs` (comum aos dois); mensagem diz que a rede da empresa pode bloquear.
+- [x] 2. `estado` sem o Tpyo usa `names::meeting_open`; mostra também a transcrição em curso.
+- [x] 3. SHA-256 e tamanho fixos dos 5 ficheiros; modelo no commit 5359861 do Hugging Face; só modelos conhecidos; marca `verificado.txt` (instalação sem marca, como a v0.3.0, faz-se de novo). O modelo já baixado bateu com o hash publicado.
+- [x] 4. Cópia do áudio em `%TEMP%` (privada) primeiro; `%PUBLIC%` só em último caso.
+- [x] 5. `only_meetings`: com janela de reunião, o chat do Teams não é lido.
+- [x] 6. Transcrição em segundo plano; `parar_audio` responde em 0 s; `estado` mostra a fase.
+- [x] Testes de cada ponto (22 automáticos) e release 0.3.1.
+- [x] Teste integral `scripts/teste-integral.ps1` (14 passos, pelo protocolo, sem o Tpyo, vozes sintéticas do Windows): 14/14 em 35 s.
+- [x] Achados do teste integral, corrigidos: (a) o PowerShell 5.1 manda o BOM no 1.º pedido → o servidor ignora-o; (b) o limiar 0,9 do Tpyo juntava uma voz feminina e uma masculina; medido: separam só com ≤ 0,6, e uma só voz fica uma de 0,5 a 0,9 → 0,6 (`TPYO_MCP_LIMIAR_VOZES`); (c) o Whisper no ficheiro inteiro saltou 8 s de fala da 2.ª voz → transcrição por turnos (cada voz à parte, todas numa chamada), com o ficheiro inteiro só como reserva, e `-mc 0`.
+- [ ] Teste com som (`-ComSom`: toca a reunião sintética nas colunas e grava-a) — precisa de autorização para tocar som.
+- [ ] Levar o limiar 0,6 e a transcrição por turnos ao Tpyo (o Tpyo usa 0,9) — decisão do Eduardo.
+
 ## Regras
 
 - Gravar exige `confirmar: true`. Grave reuniões só com o consentimento de quem participa.

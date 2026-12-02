@@ -8,6 +8,7 @@
 
 mod audio;
 mod diarize;
+mod fetch;
 mod generic;
 mod label;
 mod names;

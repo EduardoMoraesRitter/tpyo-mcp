@@ -28,11 +28,16 @@ flowchart LR
     M[Microfone] --> R1[.microfone.wav]
     S[Som do PC] --> R2[.sistema.wav]
     J[Janela do Teams/Zoom/Meet] -- quem fala, a cada ~0,8 s --> N[.nomes.json]
-    R1 & R2 --> W[Whisper: frases com tempos]
     R1 --> D1[timbre da sala + voz do dono]
     R2 --> D2[timbre online]
-    W & D1 & D2 & N --> T[.txt com os nomes]
+    D1 & D2 --> TU[turnos: cada voz à parte, até 30 s]
+    TU --> W[Whisper: todos os turnos numa chamada]
+    W & N --> T[.txt com os nomes]
 ```
+
+A transcrição é feita **turno a turno**: no teste integral, o Whisper no ficheiro inteiro saltou 8 s de fala de uma segunda voz. Com os turnos separados, nenhuma fala se perde. O ficheiro inteiro só se usa se a separação de vozes falhar.
+
+A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `estado` mostra a fase (`transcricao.fase`) até ficar `feita`.
 
 ## Ferramentas
 
@@ -51,7 +56,7 @@ flowchart LR
 
 ## O que se baixa na primeira vez
 
-Com o `curl.exe` e o `tar.exe` que já vêm com o Windows 10 e 11:
+Com o `curl.exe` e o `tar.exe` que já vêm com o Windows 10 e 11. Cada ficheiro tem **tamanho e SHA-256 fixos**: um ficheiro diferente é apagado e não corre. O curl usa `--ssl-revoke-best-effort`, para funcionar em redes de empresa que bloqueiam a verificação de revogação dos certificados (continua a recusar certificados revogados).
 
 | O quê | De onde | Tamanho | Pasta |
 |---|---|---|---|
@@ -92,7 +97,8 @@ Variáveis de ambiente (todas opcionais):
 | `TPYO_MCP_NOME` | `Eu` | O seu nome nas transcrições |
 | `TPYO_MCP_DIR` | `Documentos\tpyo-mcp` | Pasta das gravações e transcrições |
 | `TPYO_MCP_LANG` | `auto` | Língua do Whisper (`pt`, `en`…) |
-| `TPYO_MCP_WHISPER_MODEL` | `small` | Modelo do Whisper (`base` é mais rápido, `medium` mais preciso) |
+| `TPYO_MCP_WHISPER_MODEL` | `small` | Modelo do Whisper: `tiny`, `base` (mais rápido), `small`, `medium`, `large-v3-turbo` (mais preciso). Só estes, com impressão fixa |
+| `TPYO_MCP_LIMIAR_VOZES` | `0.6` | Separação de vozes: menor = mais pessoas. Medido: uma voz feminina e uma masculina só se separam com 0,6 ou menos; uma só voz fica uma até 0,9 |
 | `TPYO_EXE` | `tpyo.exe` (no `PATH`) | O Tpyo, se estiver instalado |
 | `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
 | `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
@@ -110,6 +116,14 @@ cargo test
 ```
 
 Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes inventadas. Não gravam nada.
+
+**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 14 passos, ~35 s depois dos downloads):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe
+```
+
+Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som).
 
 ## Licença
 

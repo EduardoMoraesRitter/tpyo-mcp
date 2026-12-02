@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Onde estão o Tpyo, o estado dele e as transcrições. Cada um pode vir de uma variável de
 /// ambiente (`TPYO_EXE`, `TPYO_STATE_DIR`, `TPYO_MEETINGS_DIR`).
+#[derive(Clone)]
 pub struct Paths {
     pub exe: PathBuf,
     pub state: PathBuf,
@@ -189,15 +190,23 @@ fn status(p: &Paths) -> String {
         Some(s) => json!({ "ativo": true, "ha_segundos": s }),
         None => json!({ "ativo": false }),
     };
+    let tpyo = tpyo_installed(p);
     json!({
         "gravacao_do_audio_mcp": crate::generic::status(),
-        "tpyo_instalado": tpyo_installed(p),
+        "transcricao": crate::generic::job_status(),
+        "tpyo_instalado": tpyo,
         "gravacao_da_tela": item(Kind::Screen.state()),
         "gravacao_do_audio_tpyo": item(Kind::Audio.state()),
         "reuniao_ao_vivo_a_transcrever": item("recording.state"),
-        "janela_da_reuniao_aberta": item("meeting.window"),
+        "janela_da_reuniao_aberta": meeting_window_flag(tpyo, p.state.join("meeting.window").exists(), crate::names::meeting_open),
     })
     .to_string()
+}
+
+/// Há janela de reunião aberta? Com o Tpyo, o ficheiro dele; sem o Tpyo, a própria janela
+/// (o ficheiro só o Tpyo escreve, e o `estado` dizia sempre "não"; revisão de 02/12/2026).
+fn meeting_window_flag(tpyo: bool, tpyo_file: bool, window_open: impl Fn() -> bool) -> bool {
+    if tpyo { tpyo_file || window_open() } else { window_open() }
 }
 
 fn start(p: &Paths, args: &Value, kind: Kind) -> Result<String, String> {
@@ -459,6 +468,11 @@ mod tests {
 
     #[test]
     fn the_tools_follow_the_tpyo_files() {
+        // A janela da reunião: sem o Tpyo conta a janela; com ele, o ficheiro ou a janela.
+        let cases = [(false, false, true, true), (false, true, false, false), (true, true, false, true), (true, false, true, true), (true, false, false, false)];
+        for (tpyo, file, window, esperado) in cases {
+            assert_eq!(meeting_window_flag(tpyo, file, || window), esperado, "caso: tpyo {tpyo}, ficheiro {file}, janela {window}");
+        }
         let mut p = Paths::for_test("ferramentas");
         // Sem o Tpyo instalado, as ferramentas dele dizem o que usar em vez delas.
         assert!(call("gravar_tela", &json!({"confirmar": true}), &p).unwrap().unwrap_err().contains("precisa do Tpyo"));

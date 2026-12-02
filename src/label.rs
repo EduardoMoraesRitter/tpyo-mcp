@@ -102,6 +102,30 @@ pub fn pick_online(voice: Option<String>, teams: Option<String>) -> Option<Strin
     }
 }
 
+/// Um turno: um bocado seguido de uma só voz, para transcrever à parte.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    pub start: f64,
+    pub end: f64,
+    pub speaker: String,
+}
+
+/// Junta trechos seguidos da mesma voz (pausa até `gap` s) em turnos de até `max_len` s.
+/// Transcrever turno a turno evita o que o teste integral mostrou (02/12/2026): com o ficheiro
+/// inteiro, o Whisper saltou 8 s de fala de uma segunda voz.
+pub fn turns(segs: &[Seg], gap: f64, max_len: f64) -> Vec<Turn> {
+    let mut sorted: Vec<&Seg> = segs.iter().collect();
+    sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<Turn> = Vec::new();
+    for s in sorted {
+        match out.last_mut() {
+            Some(t) if t.speaker == s.speaker && s.start - t.end <= gap && s.end - t.start <= max_len => t.end = t.end.max(s.end),
+            _ => out.push(Turn { start: s.start, end: s.end, speaker: s.speaker.clone() }),
+        }
+    }
+    out
+}
+
 /// `mm:ss` (ou `h:mm:ss`).
 pub fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -192,5 +216,11 @@ mod tests {
         for (nome, voz, teams, esperado) in cases {
             assert_eq!(pick_online(voz, teams), esperado, "caso: {nome}");
         }
+
+        // Turnos: junta a mesma voz com pausas curtas, corta noutra voz, numa pausa longa ou aos 30 s.
+        let segs = [seg(0.0, 2.0, "a"), seg(2.5, 8.0, "a"), seg(10.0, 16.0, "b"), seg(18.0, 19.0, "a"), seg(25.0, 30.0, "a"), seg(30.5, 60.0, "a")];
+        let t = turns(&segs, 1.0, 30.0);
+        let got: Vec<(f64, f64, &str)> = t.iter().map(|t| (t.start, t.end, t.speaker.as_str())).collect();
+        assert_eq!(got, vec![(0.0, 8.0, "a"), (10.0, 16.0, "b"), (18.0, 19.0, "a"), (25.0, 30.0, "a"), (30.5, 60.0, "a")]);
     }
 }

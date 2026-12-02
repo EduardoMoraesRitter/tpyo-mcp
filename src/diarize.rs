@@ -2,28 +2,32 @@
 //! sherpa-onnx `sherpa-onnx-offline-speaker-diarization.exe` + segmentação pyannote 3.0 +
 //! impressão de voz WeSpeaker ResNet34.
 //!
-//! Na primeira vez baixa tudo (~56 MB) para `%LOCALAPPDATA%\tpyo-mcp\diarization`. Se o Tpyo já
-//! tiver os mesmos ficheiros em `%LOCALAPPDATA%\tpyo\diarization`, usa esses.
+//! Na primeira vez baixa tudo (~56 MB), com tamanho e SHA-256 fixos (`fetch.rs`), para
+//! `%LOCALAPPDATA%\tpyo-mcp\diarization`. Uma pasta sem a marca de verificação instala-se de novo.
 
+use crate::fetch::{self, Asset, quiet};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const RUNTIME_URL: &str =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts.tar.bz2";
-const SEGMENTATION_URL: &str =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
-const EMBEDDING_URL: &str =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx";
-/// Tamanhos esperados (do script do Tpyo): um download partido não passa.
-const SIZES: [u64; 3] = [23_271_851, 6_958_444, 26_534_365];
+const RUNTIME: Asset = Asset {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts.tar.bz2",
+    size: 23_271_851,
+    sha256: "4b0a94f7b5c606b1b64a19a831c2127559e4b3d34e195465ebc7be73d9ed4783",
+};
+const SEGMENTATION: Asset = Asset {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+    size: 6_958_444,
+    sha256: "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
+};
+const EMBEDDING_ASSET: Asset = Asset {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx",
+    size: 26_534_365,
+    sha256: "5ef208a9da1453335308a6b6f4e6dfbd7e183a38b604de0a57664f45d257fe94",
+};
+const ALL: [Asset; 3] = [RUNTIME, SEGMENTATION, EMBEDDING_ASSET];
 const EXE: &str = "sherpa-onnx-offline-speaker-diarization.exe";
 const EMBEDDING: &str = "wespeaker_en_voxceleb_resnet34.onnx";
-
 /// Um trecho de fala: de `start` a `end` (segundos), da voz `speaker`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seg {
@@ -65,40 +69,24 @@ fn assets_in(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     Some((exe, seg, emb))
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-fn fetch(url: &str, dst: &Path, size: u64) -> Result<(), String> {
-    let st = quiet(Command::new("curl.exe").args(["-fsSL", "--retry", "3", "-o"]).arg(dst).arg(url))
-        .status()
-        .map_err(|e| format!("não consegui correr o curl.exe: {e}"))?;
-    let got = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-    if !st.success() || got != size {
-        let _ = std::fs::remove_file(dst);
-        return Err(format!("o download falhou ou veio incompleto ({got} de {size} bytes): {url}"));
-    }
-    Ok(())
-}
-
-/// Os três ficheiros, baixando-os na primeira vez.
+/// Os três ficheiros, de pacotes verificados, baixando-os na primeira vez.
 pub fn ensure() -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    for root in [local(r"tpyo-mcp\diarization"), local(r"tpyo\diarization")] {
+    let root = local(r"tpyo-mcp\diarization");
+    if fetch::is_verified(&root, &ALL) {
         if let Some(a) = assets_in(&root) {
             return Ok(a);
         }
     }
-    let root = local(r"tpyo-mcp\diarization");
+    // Sem a marca (ex.: v0.3.0, sem verificação) ou incompleta: instala de novo.
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("models")).map_err(|e| e.to_string())?;
     eprintln!("tpyo-mcp: a baixar a separação de vozes (só na primeira vez, ~56 MB)");
     let rt = root.join("runtime.tar.bz2");
     let sg = root.join("segmentation.tar.bz2");
     let result = (|| {
-        fetch(RUNTIME_URL, &rt, SIZES[0])?;
-        fetch(SEGMENTATION_URL, &sg, SIZES[1])?;
-        fetch(EMBEDDING_URL, &root.join("models").join(EMBEDDING), SIZES[2])?;
+        fetch::download(&RUNTIME, &rt)?;
+        fetch::download(&SEGMENTATION, &sg)?;
+        fetch::download(&EMBEDDING_ASSET, &root.join("models").join(EMBEDDING))?;
         for f in [&rt, &sg] {
             let ok = quiet(Command::new("tar.exe").arg("-xjf").arg(f).arg("-C").arg(&root)).status().is_ok_and(|s| s.success());
             if !ok {
@@ -110,9 +98,10 @@ pub fn ensure() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let _ = std::fs::remove_file(&rt);
     let _ = std::fs::remove_file(&sg);
     result?;
-    assets_in(&root).ok_or_else(|| "a instalação da separação de vozes ficou incompleta".into())
+    let found = assets_in(&root).ok_or("a instalação da separação de vozes ficou incompleta")?;
+    fetch::mark_verified(&root, &ALL).map_err(|e| e.to_string())?;
+    Ok(found)
 }
-
 /// Lê as linhas `início -- fim speaker_NN` do sherpa-onnx (o resto ignora-se).
 pub fn parse_output(text: &str) -> Vec<Seg> {
     text.lines()
@@ -151,13 +140,15 @@ pub fn ascii_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Uma cópia do áudio num caminho só ASCII (`%PUBLIC%`, ou a pasta temporária), apagada no fim.
+/// Uma cópia do áudio num caminho só ASCII, apagada no fim. Primeiro a pasta temporária do
+/// utilizador (privada; com nome curto se tiver acentos). `%PUBLIC%` (legível por todas as contas
+/// do PC) só em último caso. Revisão de 02/12/2026.
 struct AsciiCopy(PathBuf);
 
 impl AsciiCopy {
     fn of(wav: &Path) -> Result<AsciiCopy, String> {
         let name = format!("tpyo-mcp-vozes-{}-{}.wav", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-        let dirs = [std::env::var_os("PUBLIC").map(PathBuf::from), Some(std::env::temp_dir())];
+        let dirs = [Some(std::env::temp_dir()), std::env::var_os("PUBLIC").map(PathBuf::from)];
         for d in dirs.into_iter().flatten() {
             let dst = ascii_path(&d).join(&name);
             if dst.to_string_lossy().is_ascii() && std::fs::copy(wav, &dst).is_ok() {
@@ -174,6 +165,20 @@ impl Drop for AsciiCopy {
     }
 }
 
+/// Limiar de junção das vozes (menor = mais pessoas). Medido em 02/12/2026 (teste integral):
+/// uma voz feminina e uma masculina só se separam com 0,6 ou menos; com 0,7 a 0,9 (o valor do
+/// Tpyo) juntam-se. Uma só voz (55 s, 7 frases) fica uma pessoa de 0,5 a 0,9.
+/// `TPYO_MCP_LIMIAR_VOZES` muda-o (entre 0,3 e 1,2).
+pub const THRESHOLD: f64 = 0.6;
+
+pub fn threshold() -> f64 {
+    parse_threshold(std::env::var("TPYO_MCP_LIMIAR_VOZES").ok().as_deref())
+}
+
+fn parse_threshold(v: Option<&str>) -> f64 {
+    v.and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok()).filter(|t| (0.3..=1.2).contains(t)).unwrap_or(THRESHOLD)
+}
+
 /// Separa as vozes de um `.wav` 16 kHz mono. Vazio se não houver fala.
 pub fn run(wav: &Path) -> Result<Vec<Seg>, String> {
     let (exe, seg, emb) = ensure()?;
@@ -187,8 +192,8 @@ pub fn run(wav: &Path) -> Result<Vec<Seg>, String> {
             .arg(format!("--segmentation.num-threads={threads}"))
             .arg(format!("--embedding.model={}", emb.display()))
             .arg(format!("--embedding.num-threads={threads}"))
-            // Limiar 0,9 e número de pessoas automático: o que o Tpyo mediu como melhor.
-            .args(["--clustering.num-clusters=-1", "--clustering.cluster-threshold=0.9"])
+            .arg("--clustering.num-clusters=-1")
+            .arg(format!("--clustering.cluster-threshold={}", threshold()))
             .arg(wav)
             .current_dir(exe.parent().unwrap_or(Path::new("."))),
     )
@@ -247,7 +252,11 @@ mod tests {
         for ((a, b), esperado) in cases {
             assert_eq!(voice_at(&segs, a, b).as_deref(), esperado, "caso: {a}–{b}");
         }
-        assert!(RUNTIME_URL.contains("v1.13.8") && EMBEDDING_URL.ends_with(EMBEDDING));
+        assert!(RUNTIME.url.contains("v1.13.8") && EMBEDDING_ASSET.url.ends_with(EMBEDDING));
+        assert!(ALL.iter().all(|a| a.sha256.len() == 64 && a.size > 1_000_000));
+        for (v, esperado) in [(None, 0.6), (Some("0.8"), 0.8), (Some("0,5"), 0.5), (Some("9"), 0.6), (Some("abc"), 0.6)] {
+            assert_eq!(parse_threshold(v), esperado, "caso: {v:?}");
+        }
     }
 
     #[test]
@@ -261,6 +270,8 @@ mod tests {
         let copy = AsciiCopy::of(&f).unwrap();
         let path = copy.0.clone();
         assert!(path.to_string_lossy().is_ascii(), "{}", path.display());
+        let temp = ascii_path(&std::env::temp_dir());
+        assert!(path.starts_with(&temp), "a cópia fica na pasta temporária privada, não em %PUBLIC%: {}", path.display());
         assert_eq!(std::fs::read(&path).unwrap(), b"RIFF");
         drop(copy);
         assert!(!path.exists(), "a cópia apaga-se");
