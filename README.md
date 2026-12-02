@@ -37,7 +37,17 @@ flowchart LR
 
 ## Instalar
 
-Precisa do Tpyo instalado (Windows) e do Rust.
+Precisa do Tpyo instalado (Windows).
+
+**Sem compilar (recomendado):** baixe o `tpyo-mcp.exe` (1 MB) da página de [Releases](https://github.com/EduardoMoraesRitter/tpyo-mcp/releases/latest). Não precisa do Rust nem do Cargo. Ponha-o numa pasta sua, por exemplo `C:\Ferramentas\tpyo-mcp.exe`.
+
+Conferir o ficheiro (o valor tem de ser igual ao do `SHA256SUMS.txt` da release):
+
+```powershell
+Get-FileHash C:\Ferramentas\tpyo-mcp.exe
+```
+
+**Compilar você mesmo** (precisa do Rust):
 
 ```powershell
 cargo build --release
