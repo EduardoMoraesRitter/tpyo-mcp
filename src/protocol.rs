@@ -69,7 +69,20 @@ mod tests {
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["estado", "gravar_tela", "parar_tela", "gravar_audio", "parar_audio", "listar_reunioes", "ler_transcricao", "ultimo_video"]
+            [
+                "estado",
+                "gravar_tela",
+                "parar_tela",
+                "gravar_audio",
+                "parar_audio",
+                "listar_reunioes",
+                "ler_transcricao",
+                "ultimo_video",
+                "iniciar_reuniao",
+                "parar_reuniao",
+                "transcricao_do_teams",
+                "transcrever_arquivo"
+            ]
         );
 
         let r = ask(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nao_existe"}}"#);

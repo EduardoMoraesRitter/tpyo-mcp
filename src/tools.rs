@@ -63,7 +63,21 @@ pub fn list() -> Value {
         { "name": "ler_transcricao", "description": "Devolve o texto de uma transcrição, pelo nome dado por listar_reunioes (com o resumo, se o Tpyo o escreveu no ficheiro).",
           "inputSchema": { "type": "object", "properties": { "nome": { "type": "string" } }, "required": ["nome"] } },
         { "name": "ultimo_video", "description": "Caminho do último vídeo gravado pelo Tpyo.",
-          "inputSchema": { "type": "object", "properties": {} } }
+          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "iniciar_reuniao", "description": "Grava o áudio da reunião (Teams, Zoom, Meet: a voz de quem fala e o som do computador) e transcreve ao vivo, na janela 'Reunião ao vivo' do Tpyo.",
+          "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
+        { "name": "parar_reuniao", "description": "Para a gravação e a transcrição ao vivo e devolve o nome da transcrição (para ler_transcricao).",
+          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "transcricao_do_teams", "description": "Busca a transcrição que o próprio Teams fez de uma reunião gravada, a partir do link da gravação (SharePoint ou Stream). Pode abrir uma janela para entrar na conta Microsoft. Grava o .txt e, se nota=true, a nota no Obsidian.",
+          "inputSchema": { "type": "object", "properties": {
+              "link": { "type": "string", "description": "Link da gravação da reunião do Teams (SharePoint/Stream)." },
+              "nota": { "type": "boolean", "default": true, "description": "Criar também a nota no Obsidian." } },
+            "required": ["link"] } },
+        { "name": "transcrever_arquivo", "description": "Transcreve o áudio de um ficheiro de vídeo ou áudio já gravado (por exemplo o tela.mp4 de ultimo_video), no próprio computador. Pode levar vários minutos.",
+          "inputSchema": { "type": "object", "properties": {
+              "caminho": { "type": "string", "description": "Caminho completo do ficheiro (.mp4, .mkv, .wav, .m4a…)." },
+              "nota": { "type": "boolean", "default": true, "description": "Criar também a nota no Obsidian." } },
+            "required": ["caminho"] } }
     ])
 }
 
@@ -78,6 +92,10 @@ pub fn call(name: &str, args: &Value, p: &Paths) -> Option<Result<String, String
         "listar_reunioes" => list_meetings(p, args),
         "ler_transcricao" => read_transcript(p, args),
         "ultimo_video" => last_video(p).ok_or_else(|| "Ainda não há vídeo gravado.".to_string()),
+        "iniciar_reuniao" => start_meeting(p, args),
+        "parar_reuniao" => stop_meeting(p),
+        "transcricao_do_teams" => teams_transcript(p, args),
+        "transcrever_arquivo" => transcribe_file(p, args),
         _ => return None,
     };
     eprintln!("tpyo-mcp: {name}: {}", if r.is_ok() { "ok" } else { "recusado" });
@@ -218,6 +236,154 @@ fn list_meetings(p: &Paths, args: &Value) -> Result<String, String> {
     Ok(json!({ "reunioes": out }).to_string())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Reunião ao vivo: áudio + transcrição (a janela "Reunião ao vivo" do Tpyo)
+// ---------------------------------------------------------------------------------------------
+
+const MEETING_STATE: &str = "recording.state";
+const MEETING_WINDOW: &str = "meeting.window";
+const MEETING_START: &str = "recording.start";
+const MEETING_STOP: &str = "recording.stop";
+
+fn start_meeting(p: &Paths, args: &Value) -> Result<String, String> {
+    if args.get("confirmar").and_then(Value::as_bool) != Some(true) {
+        return Err("Não gravei: é preciso confirmar=true, e só quando a pessoa pediu para gravar.".into());
+    }
+    if p.state.join(MEETING_STATE).exists() {
+        return Err("A reunião já está a ser gravada e transcrita.".into());
+    }
+    if p.state.join(MEETING_WINDOW).exists() {
+        // A janela já está aberta: pede-lhe que comece (o mesmo que o botão Iniciar).
+        std::fs::write(p.state.join(MEETING_START), b"mcp").map_err(|e| format!("Não consegui pedir para começar: {e}"))?;
+    } else {
+        spawn_detached(p, &["--meeting", "--start"])?;
+    }
+    // O modelo de voz demora a carregar: até 60 s para o estado aparecer.
+    if wait_for(|| p.state.join(MEETING_STATE).exists(), Duration::from_secs(60)) {
+        Ok("A reunião está a ser gravada e transcrita ao vivo (janela 'Reunião ao vivo' do Tpyo).".into())
+    } else {
+        Err("Pedi ao Tpyo para começar, mas a gravação não arrancou em 60 s. Veja a janela 'Reunião ao vivo'.".into())
+    }
+}
+
+fn stop_meeting(p: &Paths) -> Result<String, String> {
+    if !p.state.join(MEETING_STATE).exists() {
+        return Err("Não há reunião a ser gravada.".into());
+    }
+    let asked = SystemTime::now();
+    std::fs::write(p.state.join(MEETING_STOP), b"mcp").map_err(|e| format!("Não consegui pedir para parar: {e}"))?;
+    // O Tpyo acaba de transcrever e grava o .txt antes de apagar o estado.
+    if !wait_for(|| !p.state.join(MEETING_STATE).exists(), Duration::from_secs(180)) {
+        return Err("Pedi para parar, mas a reunião ainda está a acabar de ser transcrita. Tente listar_reunioes daqui a pouco.".into());
+    }
+    let newest = newest_transcript_since(&p.meetings, asked - Duration::from_secs(5));
+    Ok(match newest {
+        Some(n) => format!("Reunião parada. Transcrição: {n} (use ler_transcricao)."),
+        None => "Reunião parada. A transcrição ainda não apareceu na pasta; tente listar_reunioes.".into(),
+    })
+}
+
+/// O `.txt` mais recente da pasta das reuniões, se mudou depois de `since`.
+fn newest_transcript_since(dir: &Path, since: SystemTime) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.file_name().to_string_lossy().into_owned())))
+        .filter(|(t, _)| *t >= since)
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, n)| n)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcrições: a do Teams (pelo link da gravação) e a de um ficheiro gravado
+// ---------------------------------------------------------------------------------------------
+
+fn teams_transcript(p: &Paths, args: &Value) -> Result<String, String> {
+    let link = args.get("link").and_then(Value::as_str).unwrap_or("").trim();
+    let low = link.to_ascii_lowercase();
+    if !low.starts_with("https://") || !(low.contains("sharepoint.com") || low.contains("stream") || low.contains("microsoft")) {
+        return Err("Dê o link da gravação da reunião do Teams (SharePoint ou Stream), começado por https://.".into());
+    }
+    let mut a = vec!["--fetch-transcript", link];
+    if args.get("nota").and_then(Value::as_bool) == Some(false) {
+        a.push("--no-note");
+    }
+    run_tpyo(p, &a, Duration::from_secs(15 * 60))
+}
+
+fn transcribe_file(p: &Paths, args: &Value) -> Result<String, String> {
+    let path = args.get("caminho").and_then(Value::as_str).unwrap_or("").trim().trim_matches('"');
+    if path.is_empty() || !Path::new(path).is_file() {
+        return Err(format!("Não encontrei o ficheiro \"{path}\". Dê o caminho completo (por exemplo o de ultimo_video)."));
+    }
+    let mut a = vec!["--transcribe-video", path];
+    if args.get("nota").and_then(Value::as_bool) == Some(false) {
+        a.push("--no-note");
+    }
+    run_tpyo(p, &a, Duration::from_secs(90 * 60))
+}
+
+/// Corre o Tpyo e devolve a última linha JSON que ele escreve (`{"ok": …}`). `ok:false` vira erro.
+fn run_tpyo(p: &Paths, args: &[&str], timeout: Duration) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(&p.exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Não consegui abrir o Tpyo ({}): {e}", p.exe.display()))?;
+    let mut out = child.stdout.take().expect("stdout");
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut out, &mut s);
+        s
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Err(format!("O Tpyo não acabou em {} min; parei-o.", timeout.as_secs() / 60));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let text = reader.join().unwrap_or_default();
+    let last = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("").trim().to_string();
+    match serde_json::from_str::<Value>(&last) {
+        Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(last),
+        Ok(_) => Err(last),
+        Err(_) => Err("O Tpyo acabou sem dizer o resultado. Veja o registo do Tpyo.".into()),
+    }
+}
+
+/// Lança o Tpyo solto (sem consola e sem ficar preso a este processo).
+fn spawn_detached(p: &Paths, args: &[&str]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(&p.exe);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Não consegui abrir o Tpyo ({}): {e}", p.exe.display()))
+}
+
+fn wait_for(cond: impl Fn() -> bool, max: Duration) -> bool {
+    let deadline = Instant::now() + max;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    cond()
+}
+
 /// Até 200 KB de texto: chega para uma reunião longa e não enche o contexto do agente.
 const MAX_TEXT: usize = 200 * 1024;
 
@@ -299,5 +465,66 @@ mod tests {
         let t = call("ler_transcricao", &json!({"nome": "grande.txt"}), &p).unwrap().unwrap();
         assert!(t.contains("[cortado") && t.len() < big.len());
         assert!(call("nao_existe", &json!({}), &p).is_none());
+    }
+
+    #[test]
+    fn the_live_meeting_and_the_transcriptions_follow_the_tpyo() {
+        let p = Paths::for_test("reuniao");
+        // Gravar exige confirmar; parar sem reunião diz porquê.
+        assert!(call("iniciar_reuniao", &json!({}), &p).unwrap().unwrap_err().contains("confirmar=true"));
+        assert!(call("parar_reuniao", &json!({}), &p).unwrap().unwrap_err().contains("Não há reunião"));
+
+        // Janela aberta: o MCP pede "começar"; um Tpyo falso vê o pedido e cria o estado.
+        std::fs::write(p.state.join(MEETING_WINDOW), "1").unwrap();
+        let state = p.state.clone();
+        let fake = std::thread::spawn(move || {
+            while !state.join(MEETING_START).exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::fs::write(state.join(MEETING_STATE), "1").unwrap();
+        });
+        assert!(call("iniciar_reuniao", &json!({"confirmar": true}), &p).unwrap().unwrap().contains("ao vivo"));
+        fake.join().unwrap();
+        assert!(call("iniciar_reuniao", &json!({"confirmar": true}), &p).unwrap().unwrap_err().contains("já está"));
+
+        // Parar: o Tpyo falso grava o .txt e apaga o estado; o MCP devolve o nome.
+        let (state, meetings) = (p.state.clone(), p.meetings.clone());
+        let fake = std::thread::spawn(move || {
+            while !state.join(MEETING_STOP).exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::fs::write(meetings.join("Reunião ao vivo — 2026-12-02.txt"), "texto").unwrap();
+            std::fs::remove_file(state.join(MEETING_STATE)).unwrap();
+        });
+        let r = call("parar_reuniao", &json!({}), &p).unwrap().unwrap();
+        fake.join().unwrap();
+        assert!(r.contains("Reunião ao vivo — 2026-12-02.txt"), "{r}");
+
+        // Transcrições: validam o pedido antes de chamar o Tpyo.
+        for bad in [json!({}), json!({"link": "http://x.com"}), json!({"link": "https://exemplo.com/video"})] {
+            assert!(call("transcricao_do_teams", &bad, &p).unwrap().unwrap_err().contains("link da gravação"), "caso: {bad}");
+        }
+        assert!(call("transcrever_arquivo", &json!({"caminho": "C:\\nao\\existe.mp4"}), &p).unwrap().unwrap_err().contains("Não encontrei"));
+        // Com um link certo mas sem o Tpyo instalado, diz que não o abriu.
+        let r = call("transcricao_do_teams", &json!({"link": "https://empresa.sharepoint.com/:v:/g/abc"}), &p).unwrap();
+        assert!(r.unwrap_err().contains("Não consegui abrir o Tpyo"));
+    }
+
+    #[test]
+    fn the_tpyo_result_line_decides_success_or_error() {
+        // Um .cmd faz de Tpyo: escreve linhas de progresso e, no fim, a linha JSON que decide.
+        let mut p = Paths::for_test("resultado");
+        let fake = p.state.join("tpyo-falso.cmd");
+        std::fs::write(
+            &fake,
+            "@echo off\r\necho etapa 1\r\nif \"%1\"==\"ok\" echo {\"ok\": true, \"txt\": \"a.txt\"}\r\n\
+             if \"%1\"==\"erro\" echo {\"ok\": false, \"error\": \"sem login\"}\r\nif \"%1\"==\"nada\" echo sem json\r\n",
+        )
+        .unwrap();
+        p.exe = fake;
+        let t = Duration::from_secs(20);
+        assert_eq!(run_tpyo(&p, &["ok"], t).unwrap(), "{\"ok\": true, \"txt\": \"a.txt\"}");
+        assert!(run_tpyo(&p, &["erro"], t).unwrap_err().contains("sem login"));
+        assert!(run_tpyo(&p, &["nada"], t).unwrap_err().contains("sem dizer o resultado"));
     }
 }
