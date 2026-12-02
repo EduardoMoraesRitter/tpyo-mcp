@@ -17,7 +17,9 @@
 param(
     [string]$Exe = "",
     [switch]$ComSom,
-    [switch]$Manter
+    [switch]$Manter,
+    # Força uma só voz (para testar como num PC com uma voz só, como o de um colega).
+    [switch]$UmaVoz
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Exe) {
@@ -33,9 +35,34 @@ function Check([string]$step, [bool]$ok, [string]$detail) {
     [void]$results.Add([pscustomobject]@{ Passo = $step; Resultado = $(if ($ok) { 'OK' } else { 'FALHOU' }); Detalhe = $detail })
     Write-Host ("[{0}] {1}  {2}" -f $(if ($ok) { 'OK' } else { 'FALHOU' }), $step, $detail)
 }
+# Passo que não se aplica a este PC (ex.: separar duas vozes com uma voz só). Não conta como falha.
+function Skip([string]$step, [string]$detail) {
+    [void]$results.Add([pscustomobject]@{ Passo = $step; Resultado = 'N/A'; Detalhe = $detail })
+    Write-Host ("[N/A] {0}  {1}" -f $step, $detail)
+}
 
 # --- voz sintética do Windows para .wav 16 kHz mono ---------------------------------------
 Add-Type -AssemblyName System.Speech
+function Get-Voices {
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    try { @($s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo }) } finally { $s.Dispose() }
+}
+# A voz A (de preferência a Maria, senão uma pt-PT/pt-BR, senão a primeira) e a voz B (a David,
+# senão outra diferente da A). Com -UmaVoz, B fica vazia.
+function Pick-Voices {
+    $v = @(Get-Voices)
+    if ($v.Count -eq 0) { throw 'Não há nenhuma voz do Windows instalada (Definições > Hora e idioma > Fala).' }
+    $a = $v | Where-Object { $_.Name -match 'Maria' } | Select-Object -First 1
+    if (-not $a) { $a = $v | Where-Object { $_.Culture.Name -like 'pt-*' } | Select-Object -First 1 }
+    if (-not $a) { $a = $v[0] }
+    $b = $null
+    if (-not $UmaVoz) {
+        $b = $v | Where-Object { $_.Name -match 'David' } | Select-Object -First 1
+        if (-not $b) { $b = $v | Where-Object { $_.Name -ne $a.Name } | Select-Object -First 1 }
+    }
+    [pscustomobject]@{ A = $a.Name; B = $(if ($b) { $b.Name } else { $null }) }
+}
+
 function Say([string]$voice, [string]$text, [string]$path) {
     $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
     $s.SelectVoice($voice)
@@ -114,10 +141,17 @@ try {
     Check '4. ferramenta do Tpyo recusa sem ele' ((Tool 'gravar_tela' @{ confirmar = $true }).Text -match 'precisa do Tpyo') ''
     Check '5. gravar sem confirmar recusa' ((Tool 'gravar_audio' @{}).Text -match 'confirmar=true') ''
 
-    # Reunião sintética: Maria (Ana) — David (Bruno) — Maria (Ana)
-    Say 'Microsoft Maria Desktop' 'Bom dia a todos. Hoje vamos rever o relatório de vendas do trimestre e os prazos do projeto.' "$tmp\a1.wav"
-    Say 'Microsoft David Desktop' 'Eu revi os números ontem e o contrato do cliente precisa de ser assinado antes de sexta-feira.' "$tmp\b1.wav"
-    Say 'Microsoft Maria Desktop' 'Combinado. Eu envio a nova versão da proposta ainda hoje à tarde.' "$tmp\a2.wav"
+    # Vozes instaladas neste PC. Se não houver a Maria/David, usa as que houver; sem duas vozes,
+    # os passos de duas pessoas ficam N/A (o PC do colega só tinha a Zira, 02/12/2026).
+    $picked = Pick-Voices
+    $duas = [bool]$picked.B
+    Check '4b. vozes do Windows escolhidas' $true ("A: " + $picked.A + $(if ($duas) { ", B: " + $picked.B } else { " (uma voz só)" }))
+    $voiceB = if ($duas) { $picked.B } else { $picked.A }
+
+    # Reunião sintética: A (Ana) — B (Bruno) — A (Ana)
+    Say $picked.A 'Bom dia a todos. Hoje vamos rever o relatório de vendas do trimestre e os prazos do projeto.' "$tmp\a1.wav"
+    Say $voiceB 'Eu revi os números ontem e o contrato do cliente precisa de ser assinado antes de sexta-feira.' "$tmp\b1.wav"
+    Say $picked.A 'Combinado. Eu envio a nova versão da proposta ainda hoje à tarde.' "$tmp\a2.wav"
     $sil = New-Object byte[] 32000
     $parts = @((Pcm "$tmp\a1.wav"), $sil, (Pcm "$tmp\b1.wav"), $sil, (Pcm "$tmp\a2.wav"))
     $all = New-Object System.Collections.Generic.List[byte]; foreach ($x in $parts) { $all.AddRange([byte[]]$x) }
@@ -163,20 +197,28 @@ try {
     Copy-Item "$tmp\sintetica.wav" "$tmp\Reuniao sintetica.wav"; Copy-Item "$tmp\sintetica.wav" "$tmp\Reuniao sintetica.sistema.wav"
     [IO.File]::WriteAllText("$tmp\Reuniao sintetica.nomes.json", (ConvertTo-Json -InputObject $samples -Depth 4 -Compress))
     $r = Tool 'transcrever' @{ caminho = "$tmp\Reuniao sintetica.wav" }
-    Check '10. transcrever (duas vozes) começa' (-not $r.Error) ''
+    Check '10. transcrever começa' (-not $r.Error) ''
     $job = WaitTranscription 900
     Check '11. transcrição acabou' ($job -and -not $job.erro) ("fase: " + $job.fase + $(if ($job.erro) { "; erro: " + $job.erro } else { '' }))
     $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
     $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
-    Check '12. nomes por ordem: Ana, Bruno, Ana' (($who -join ',') -eq 'Ana,Bruno,Ana') ($who -join ', ')
+    if ($duas) {
+        Check '12. nomes por ordem: Ana, Bruno, Ana' (($who -join ',') -eq 'Ana,Bruno,Ana') ($who -join ', ')
+    } else {
+        Skip '12. nomes por ordem' 'só uma voz neste PC: não há duas pessoas para separar'
+    }
 
     # 13: a separação pelo timbre sozinha (sem nomes) também distingue as duas vozes
-    Remove-Item "$tmp\Reuniao sintetica.nomes.json"
-    $r = Tool 'transcrever' @{ caminho = "$tmp\Reuniao sintetica.wav" }
-    $job = WaitTranscription 900
-    $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
-    $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
-    Check '13. só pelo timbre: duas vozes diferentes' ((@($who | Select-Object -Unique).Count -eq 2) -and $who[0] -eq $who[2] -and $who[0] -ne $who[1]) ($who -join ', ')
+    if ($duas) {
+        Remove-Item "$tmp\Reuniao sintetica.nomes.json"
+        $r = Tool 'transcrever' @{ caminho = "$tmp\Reuniao sintetica.wav" }
+        $job = WaitTranscription 900
+        $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
+        $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
+        Check '13. só pelo timbre: duas vozes diferentes' ((@($who | Select-Object -Unique).Count -eq 2) -and $who[0] -eq $who[2] -and $who[0] -ne $who[1]) ($who -join ', ')
+    } else {
+        Skip '13. só pelo timbre' 'só uma voz neste PC: não há duas pessoas para separar'
+    }
 
     $list = (Tool 'listar_reunioes' @{ limite = 10 }).Text | ConvertFrom-Json
     Check '14. listar_reunioes' ($list.reunioes.Count -ge 2) ("$($list.reunioes.Count) transcrições")
@@ -186,8 +228,9 @@ finally {
     if (-not $proc.HasExited) { $proc.Kill() }
     if ($Manter) { Write-Host "Ficheiros em $tmp" } else { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }
-$fail = @($results | Where-Object { $_.Resultado -ne 'OK' }).Count
+$fail = @($results | Where-Object { $_.Resultado -eq 'FALHOU' }).Count
+$na = @($results | Where-Object { $_.Resultado -eq 'N/A' }).Count
 Write-Host ""
 $results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-Write-Host ("{0} de {1} passos OK" -f ($results.Count - $fail), $results.Count)
+Write-Host ("{0} de {1} passos OK ({2} não se aplicam a este PC)" -f ($results.Count - $fail - $na), $results.Count, $na)
 exit $fail

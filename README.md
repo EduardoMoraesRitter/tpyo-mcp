@@ -131,7 +131,7 @@ Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes i
 powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe
 ```
 
-Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar.
+Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Escolhe as vozes instaladas no PC (prefere a Maria e a David; se só houver uma voz, os passos de duas pessoas ficam N/A, sem falhar). `-UmaVoz` força o modo de uma voz só. Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar.
 
 ## Licença
 
