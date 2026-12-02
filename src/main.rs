@@ -6,6 +6,7 @@
 
 mod audio;
 mod generic;
+mod names;
 mod protocol;
 mod tools;
 mod whisper;
