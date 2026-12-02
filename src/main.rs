@@ -1,13 +1,16 @@
 //! `tpyo-mcp`: servidor MCP (Model Context Protocol) por stdio.
 //!
 //! Lê um pedido JSON-RPC por linha no stdin e escreve uma resposta por linha no stdout.
-//! Grava o áudio e transcreve sozinho (`generic.rs`, `audio.rs`, `whisper.rs`); as ferramentas de\n//! tela e de reunião ao vivo falam com o Tpyo, se estiver instalado (`tools.rs`).
+//! Grava o áudio e transcreve sozinho, com quem disse cada frase (`generic.rs`, `audio.rs`,
+//! `whisper.rs`, `diarize.rs`, `names.rs`, `label.rs`); as ferramentas de tela e de reunião ao
+//! vivo falam com o Tpyo, se estiver instalado (`tools.rs`).
 //! O stdout é só do protocolo; mensagens para pessoas vão para o stderr.
 
 mod audio;
 mod diarize;
 mod generic;
 mod label;
+mod names;
 mod names_bridge;
 mod protocol;
 mod tools;
