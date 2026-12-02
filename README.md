@@ -39,6 +39,13 @@ A transcrição é feita **turno a turno**: no teste integral, o Whisper no fich
 
 A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `estado` mostra a fase (`transcricao.fase`) até ficar `feita`.
 
+**Texto durante a reunião (versão 0.4.0):** enquanto grava, o texto vai aparecendo num ficheiro `<gravação>.ao-vivo.txt`. A cada ~15 s de fala nova, de cada canal, o Whisper transcreve esse bocado e a linha é acrescentada. A ferramenta `ler_ao_vivo` devolve só as linhas novas desde a última leitura (`desde_linha`).
+
+- Os nomes ao vivo são **provisórios**: online, o que o Teams mostra a falar naquele momento; na sala, "Sala". Os nomes certos vêm na transcrição completa, depois de `parar_audio`.
+- O áudio é cortado num momento de silêncio, para não partir palavras. Bocados sem voz são saltados, porque o Whisper inventa frases no silêncio.
+- O áudio fica sempre guardado (a mistura e cada canal), para poder conferir depois.
+- Na primeira gravação, o texto ao vivo só começa quando os downloads do Whisper e dos modelos acabarem (cerca de 530 MB). O áudio começa a ser gravado logo.
+
 ## Ferramentas
 
 **Em qualquer PC com Windows (sem o Tpyo):**
@@ -47,6 +54,7 @@ A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `es
 |---|---|
 | `gravar_audio` | Grava o som do PC e, se `microfone: true` (padrão), o microfone. Segue a janela da reunião para os nomes. Exige `confirmar: true` |
 | `parar_audio` | Para, grava os `.wav` e transcreve com os nomes (se `transcrever` não for `false`) |
+| `ler_ao_vivo` | Lê o texto da transcrição feita durante a gravação. Com `desde_linha`, devolve só as linhas novas |
 | `registar_minha_voz` | Grava 15 s da voz do dono, para o reconhecer na sala. Exige `confirmar: true` |
 | `transcrever` | Transcreve um áudio (`.wav`, `.mp3`, `.flac`, `.ogg`). Numa gravação deste MCP, refaz com os canais e os nomes |
 | `estado` | O que está a gravar agora |
@@ -123,7 +131,7 @@ Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes i
 powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe
 ```
 
-Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som).
+Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar.
 
 ## Licença
 
