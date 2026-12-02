@@ -135,7 +135,7 @@ try {
     $need = 'gravar_audio', 'parar_audio', 'registar_minha_voz', 'transcrever', 'estado', 'ler_transcricao'
     Check '2. ferramentas' (@($need | Where-Object { $names -notcontains $_ }).Count -eq 0) ("$($names.Count) ferramentas")
     $st = (Tool 'estado').Text | ConvertFrom-Json
-    Check '3. estado sem o Tpyo' (-not $st.tpyo_instalado) ("janela da reunião aberta: " + $st.janela_da_reuniao_aberta)
+    Check '3. estado sem o Tpyo' ((-not $st.tpyo_instalado.ativo) -and ($st.modelos.whisper -ne $null)) ("janela da reunião aberta: " + $st.janela_da_reuniao_aberta.ativo + "; pasta dos modelos: " + $st.modelos.whisper)
 
     # 4-5: recusas
     Check '4. ferramenta do Tpyo recusa sem ele' ((Tool 'gravar_tela' @{ confirmar = $true }).Text -match 'precisa do Tpyo') ''

@@ -33,9 +33,10 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Argumentos do `curl.exe` (antes de `-o <destino> <url>`).
-pub fn curl_args() -> [&'static str; 5] {
-    ["-fsSL", "--ssl-revoke-best-effort", "--retry", "3", "--max-time"]
+/// Argumentos do `curl.exe` (antes de `-o <destino> <url>`). Sem limite de tempo total (o modelo
+/// grande tem 1,5 GB e numa rede lenta passava dos 30 min): só falha se a ligação cair de vez.
+pub fn curl_args() -> [&'static str; 8] {
+    ["-fsSL", "--ssl-revoke-best-effort", "--retry", "5", "--retry-delay", "10", "--connect-timeout", "60"]
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -67,11 +68,12 @@ pub fn verify(path: &Path, a: &Asset) -> Result<(), String> {
 /// Baixa `a` para `dst` (por `.part`) e verifica. Só fica `dst` se estiver certo.
 pub fn download(a: &Asset, dst: &Path) -> Result<(), String> {
     let part = dst.with_extension("part");
-    let st = quiet(Command::new("curl.exe").args(curl_args()).arg("1800").arg("-o").arg(&part).arg(a.url))
+    // `-C -`: se ficou um .part de uma tentativa anterior, retoma a partir dele.
+    let st = quiet(Command::new("curl.exe").args(curl_args()).args(["-C", "-", "-o"]).arg(&part).arg(a.url))
         .status()
         .map_err(|e| format!("não consegui correr o curl.exe: {e}"))?;
     if !st.success() {
-        let _ = std::fs::remove_file(&part);
+        // O .part fica: a próxima tentativa continua daqui.
         return Err(format!(
             "o download falhou (código {} do curl). Se for uma rede de empresa, pode estar a bloquear o GitHub ou o Hugging Face: {}",
             st.code().unwrap_or(-1),
@@ -103,6 +105,7 @@ mod tests {
     fn downloads_are_checked_by_size_and_fingerprint() {
         assert!(curl_args().contains(&"--ssl-revoke-best-effort"), "rede de empresa: CRYPT_E_NO_REVOCATION_CHECK");
         assert!(!curl_args().contains(&"--ssl-no-revoke"), "nunca desligar a verificação toda");
+        assert!(!curl_args().contains(&"--max-time"), "sem limite total: o modelo grande demora mais de 30 min");
         let d = std::env::temp_dir().join(format!("tpyo-mcp-fetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

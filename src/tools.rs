@@ -198,11 +198,15 @@ fn status(p: &Paths) -> String {
         "gravacao_do_audio_mcp": crate::generic::status(),
         "ao_vivo": crate::generic::live_status(),
         "transcricao": crate::generic::job_status(),
-        "tpyo_instalado": tpyo,
+        "tpyo_instalado": { "ativo": tpyo },
+        "modelos": {
+            "whisper": crate::whisper::dir().display().to_string(),
+            "separacao_de_vozes": crate::diarize::root().display().to_string()
+        },
         "gravacao_da_tela": item(Kind::Screen.state()),
         "gravacao_do_audio_tpyo": item(Kind::Audio.state()),
         "reuniao_ao_vivo_a_transcrever": item("recording.state"),
-        "janela_da_reuniao_aberta": meeting_window_flag(tpyo, p.state.join("meeting.window").exists(), crate::names::meeting_open),
+        "janela_da_reuniao_aberta": { "ativo": meeting_window_flag(tpyo, p.state.join("meeting.window").exists(), crate::names::meeting_open) },
     })
     .to_string()
 }
@@ -359,10 +363,23 @@ fn newest_transcript_since(dir: &Path, since: SystemTime) -> Option<String> {
 // Transcrições: a do Teams (pelo link da gravação) e a de um ficheiro gravado
 // ---------------------------------------------------------------------------------------------
 
+/// Só links das gravações da Microsoft (SharePoint, Stream, Teams), em https, sem utilizador no
+/// endereço. Antes bastava a palavra "stream" ou "microsoft" em qualquer parte do link.
+pub fn is_teams_link(link: &str) -> bool {
+    let low = link.trim().to_ascii_lowercase();
+    let Some(rest) = low.strip_prefix("https://") else { return false };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_port.contains('@') {
+        return false;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    const ALLOWED: [&str; 4] = ["sharepoint.com", "stream.microsoft.com", "teams.microsoft.com", "teams.live.com"];
+    ALLOWED.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
 fn teams_transcript(p: &Paths, args: &Value) -> Result<String, String> {
     let link = args.get("link").and_then(Value::as_str).unwrap_or("").trim();
-    let low = link.to_ascii_lowercase();
-    if !low.starts_with("https://") || !(low.contains("sharepoint.com") || low.contains("stream") || low.contains("microsoft")) {
+    if !is_teams_link(link) {
         return Err("Dê o link da gravação da reunião do Teams (SharePoint ou Stream), começado por https://.".into());
     }
     let mut a = vec!["--fetch-transcript", link];
@@ -538,6 +555,24 @@ mod tests {
         let t = call("ler_transcricao", &json!({"nome": "grande.txt"}), &p).unwrap().unwrap();
         assert!(t.contains("[cortado") && t.len() < big.len());
         assert!(call("nao_existe", &json!({}), &p).is_none());
+    }
+
+    #[test]
+    fn teams_links_only_from_microsoft_recording_hosts() {
+        let ok = ["https://empresa.sharepoint.com/:v:/g/abc", "https://web.stream.microsoft.com/video/x", "https://teams.microsoft.com/l/meetup-join/x", "HTTPS://EMPRESA.SHAREPOINT.COM/x"];
+        for l in ok {
+            assert!(is_teams_link(l), "caso: {l}");
+        }
+        for l in [
+            "http://empresa.sharepoint.com/x",
+            "https://sharepoint.com.evil.com/x",
+            "https://evil.com/sharepoint.com",
+            "https://evil.com/stream",
+            "https://a.b@sharepoint.com/x",
+            "https://fakesharepoint.com/x",
+        ] {
+            assert!(!is_teams_link(l), "caso: {l}");
+        }
     }
 
     #[test]

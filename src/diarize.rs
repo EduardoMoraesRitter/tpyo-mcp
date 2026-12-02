@@ -28,6 +28,11 @@ const EMBEDDING_ASSET: Asset = Asset {
 const ALL: [Asset; 3] = [RUNTIME, SEGMENTATION, EMBEDDING_ASSET];
 const EXE: &str = "sherpa-onnx-offline-speaker-diarization.exe";
 const EMBEDDING: &str = "wespeaker_en_voxceleb_resnet34.onnx";
+/// A pasta onde ficam os modelos da separação de vozes (o `estado` mostra-a).
+pub fn root() -> PathBuf {
+    local(r"tpyo-mcp\diarization")
+}
+
 /// Um trecho de fala: de `start` a `end` (segundos), da voz `speaker`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seg {

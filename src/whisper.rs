@@ -124,7 +124,7 @@ pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
 pub fn args(model: &Path, audio: &Path, out_base: &Path, lang: &str, threads: usize) -> Vec<std::ffi::OsString> {
     let mut v: Vec<std::ffi::OsString> = vec!["-m".into(), model.into(), "-f".into(), audio.into(), "-l".into(), lang.into()];
     // -mc 0: sem contexto entre janelas; o Whisper salta e inventa menos em áudio longo.
-    v.extend(["-ocsv".into(), "-of".into(), out_base.into(), "-np".into(), "-mc".into(), "0".into(), "-t".into(), threads.to_string().into()]);
+    v.extend(["-ocsv".into(), "-of".into(), out_base.into(), "-np".into(), "-sns".into(), "-mc".into(), "0".into(), "-t".into(), threads.to_string().into()]);
     v
 }
 
@@ -152,6 +152,34 @@ pub fn parse_csv(csv: &str) -> Vec<Line> {
         .collect()
 }
 
+/// Frases que o Whisper inventa em silêncio ou em música ("(upbeat music)", "[música]", "♪",
+/// "Legendas pela comunidade"). Só se apanham frases curtas: uma fala real com essas palavras passa.
+pub fn is_noise(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']')) {
+        return true;
+    }
+    if t.contains('♪') || t.contains('♫') {
+        return true;
+    }
+    const KNOWN: [&str; 9] = [
+        "upbeat music",
+        "music playing",
+        "background music",
+        "legendas pela comunidade",
+        "subtitles by",
+        "thanks for watching",
+        "obrigado por assistir",
+        "amara.org",
+        "transcribed by",
+    ];
+    let low = t.to_lowercase();
+    low.split_whitespace().count() <= 8 && KNOWN.iter().any(|k| low.contains(k))
+}
+
 /// Transcreve `audio` (.wav, .mp3, .flac, .ogg) e devolve as frases com os tempos.
 pub fn transcribe(audio: &Path, out_base: &Path) -> Result<Vec<Line>, String> {
     let (cli, model) = ensure()?;
@@ -177,7 +205,7 @@ const BATCH: usize = 40;
 /// `whisper-cli` escreve `<ficheiro>.csv` ao lado de cada um.
 pub fn args_many(model: &Path, files: &[std::path::PathBuf], lang: &str, threads: usize) -> Vec<std::ffi::OsString> {
     let mut v: Vec<std::ffi::OsString> = vec!["-m".into(), model.into(), "-l".into(), lang.into()];
-    v.extend(["-ocsv".into(), "-np".into(), "-mc".into(), "0".into(), "-t".into(), threads.to_string().into()]);
+    v.extend(["-ocsv".into(), "-np".into(), "-sns".into(), "-mc".into(), "0".into(), "-t".into(), threads.to_string().into()]);
     for f in files {
         v.push("-f".into());
         v.push(f.into());
@@ -222,10 +250,13 @@ mod tests {
         assert!(BIN.url.contains("/b5907/") && BIN.sha256.len() == 64);
         let a = args(Path::new("m.bin"), Path::new("r.wav"), Path::new("r"), "pt", 4);
         let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert_eq!(a, ["-m", "m.bin", "-f", "r.wav", "-l", "pt", "-ocsv", "-of", "r", "-np", "-mc", "0", "-t", "4"]);
+        assert_eq!(a, ["-m", "m.bin", "-f", "r.wav", "-l", "pt", "-ocsv", "-of", "r", "-np", "-sns", "-mc", "0", "-t", "4"]);
+        assert!(is_noise("(upbeat music)") && is_noise("[música]") && is_noise("♪ la la ♪") && is_noise(""));
+        assert!(is_noise("Legendas pela comunidade Amara.org"), "frase inventada conhecida");
+        assert!(!is_noise("Bom dia a todos, vamos começar a reunião."));
         let many = args_many(Path::new("m.bin"), &[PathBuf::from("t1.wav"), PathBuf::from("t2.wav")], "pt", 4);
         let many: Vec<String> = many.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert_eq!(many, ["-m", "m.bin", "-l", "pt", "-ocsv", "-np", "-mc", "0", "-t", "4", "-f", "t1.wav", "-f", "t2.wav"]);
+        assert_eq!(many, ["-m", "m.bin", "-l", "pt", "-ocsv", "-np", "-sns", "-mc", "0", "-t", "4", "-f", "t1.wav", "-f", "t2.wav"]);
         let csv = "start,end,text\n0,3480,\" Bom dia, Pedro.\"\n3480,5000,\" Ele disse \"\"ok\"\".\"\n5000,5100,\"\"\n";
         assert_eq!(
             parse_csv(csv),

@@ -85,6 +85,7 @@ pub fn live_status() -> Value {
             "ficheiro": f.file_name().map(|n| n.to_string_lossy().into_owned()),
             "linhas": n.load(Ordering::SeqCst),
             "a_decorrer": CURRENT.lock().map(|c| c.is_some()).unwrap_or(false),
+            "aviso": crate::live::warning(),
         }),
         None => json!({ "linhas": 0 }),
     }
@@ -179,6 +180,64 @@ fn live_transcriber() -> crate::live::Transcriber {
     Box::new(|wav: &Path| crate::whisper::transcribe(wav, &wav.with_extension("")))
 }
 
+/// Vigia da gravação: para sozinha quando a reunião fecha (a janela deixa de aparecer durante 60 s,
+/// depois de ter aparecido), e sempre ao fim de 4 horas. Sem ver reunião nenhuma, só para no limite.
+/// Foi o caso de uma chamada que acabou e a gravação continuou a correr 20 minutos em silêncio.
+fn spawn_auto_stop(p: &Paths) {
+    let p = p.clone();
+    let _ = std::thread::Builder::new().name("tpyo-mcp-auto-parar".into()).spawn(move || {
+        let t0 = std::time::Instant::now();
+        let mut seen = false;
+        let mut gone: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let recording = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
+            if !recording {
+                return;
+            }
+            if crate::names::meeting_open() {
+                seen = true;
+                gone = None;
+            } else if seen {
+                gone.get_or_insert_with(std::time::Instant::now);
+            }
+            let gone_for = gone.map(|g| g.elapsed());
+            if let Some(motivo) = auto_stop_reason(seen, gone_for, t0.elapsed()) {
+                let _ = stop_with(&p, true, Some(motivo));
+                return;
+            }
+        }
+    });
+}
+
+/// A regra da paragem automática (função pura, para testar): `seen` = já apareceu uma janela de
+/// reunião; `gone_for` = há quanto tempo ela não aparece; `elapsed` = desde o início da gravação.
+pub fn auto_stop_reason(seen: bool, gone_for: Option<Duration>, elapsed: Duration) -> Option<&'static str> {
+    if elapsed >= Duration::from_secs(4 * 3600) {
+        return Some("limite de 4 horas");
+    }
+    if seen && gone_for.is_some_and(|g| g >= Duration::from_secs(60)) {
+        return Some("a reunião fechou: a janela não aparece há 60 s");
+    }
+    None
+}
+
+/// Um balão do Windows para quem usa o PC. Corre à parte e não espera por ele.
+fn balloon(text: &str) {
+    let msg = text.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.BalloonTipTitle='Tpyo MCP'; $n.BalloonTipText='{msg}'; $n.ShowBalloonTip(6000); Start-Sleep -Seconds 7; $n.Dispose()"
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let _ = cmd.spawn();
+}
+
 pub fn status() -> Value {
     match CURRENT.lock().ok().as_deref().and_then(|c| c.as_ref()) {
         Some(l) => json!({
@@ -227,25 +286,42 @@ pub fn start(p: &Paths, args: &Value) -> Result<String, String> {
         if with_mic && fontes.len() == 1 { " O microfone não abriu: só o som do computador." } else { "" }
     );
     *cur = Some(Live { rec, names_stop, names, live });
+    // Quem usa o PC vê que está a gravar; quem participa tem de ser avisado pela pessoa.
+    balloon("Gravação do áudio em curso. Avise quem participa da reunião.");
+    spawn_auto_stop(p);
     Ok(msg)
 }
 
 pub fn stop(p: &Paths, args: &Value) -> Result<String, String> {
+    let transcrever = args.get("transcrever").and_then(Value::as_bool).unwrap_or(true);
+    stop_with(p, transcrever, None)
+}
+
+/// Para a gravação. `motivo`, se houver (ex.: a reunião fechou), fica escrito no ficheiro ao vivo.
+pub fn stop_with(p: &Paths, transcrever: bool, motivo: Option<&str>) -> Result<String, String> {
     let live = CURRENT.lock().map_err(|_| "estado da gravação estragado".to_string())?.take();
     let Some(live) = live else {
         return Err("Não há gravação de áudio a correr.".into());
     };
     live.names_stop.store(true, Ordering::SeqCst);
     // A fase ao vivo transcreve o último bocado antes de a gravação fechar os ficheiros.
-    live.live.stop(Duration::from_secs(30));
+    // Só uma pequena espera: a transcrição ao vivo do último bocado acaba em segundo plano
+    // (se ainda estiver a baixar o Whisper, não se espera por isso: foi o que dava 30 s).
+    live.live.stop(Duration::from_secs(3));
     let samples = live.names.and_then(|h| h.join().ok()).unwrap_or_default();
     let done = live.rec.finish()?;
     save_samples(&done.mix, &samples);
+    if let Some(m) = motivo {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(done.mix.with_extension("ao-vivo.txt")) {
+            let _ = std::io::Write::write_all(&mut f, format!("(Gravação parada: {m}.)\n").as_bytes());
+        }
+    }
+    balloon("Gravação parada. A transcrição completa começa em segundo plano.");
     if let Ok(mut last) = LAST_WAV.lock() {
         *last = Some(done.mix.clone());
     }
     let mut msg = format!("Gravação parada: {:.0} s, em {}.", done.secs, done.mix.display());
-    if args.get("transcrever").and_then(Value::as_bool).unwrap_or(true) {
+    if transcrever {
         let name = done.mix.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let paths = p.clone();
         match run_in_background(&name, move || process(&paths, &done, &samples)) {
@@ -473,7 +549,7 @@ fn by_turns(sides: &[Side], samples: &[NameSample]) -> Result<Vec<(f64, String, 
         set_phase(&format!("a transcrever a voz (Whisper), {} turnos", files.len()));
         let texts = if files.is_empty() { Vec::new() } else { crate::whisper::transcribe_many(&files)? };
         let mut rows: Vec<(f64, String, String)> =
-            meta.into_iter().zip(texts).filter(|(_, t)| !t.trim().is_empty()).map(|((at, who), text)| (at, who, text)).collect();
+            meta.into_iter().zip(texts).filter(|(_, t)| !t.trim().is_empty() && !crate::whisper::is_noise(t)).map(|((at, who), text)| (at, who, text)).collect();
         rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         Ok(rows)
     })();
@@ -499,7 +575,7 @@ fn whole_file(done: &Finished, txt: &Path, sides: &[Side], samples: &[NameSample
         let voice = if from_room { voice } else { label::pick_online(voice, label::name_at(samples, line.start, line.end)) };
         voice.unwrap_or_else(|| fallback.to_string())
     };
-    Ok(lines.iter().map(|l| (l.start, who(l), l.text.clone())).collect())
+    Ok(lines.iter().filter(|l| !crate::whisper::is_noise(&l.text)).map(|l| (l.start, who(l), l.text.clone())).collect())
 }
 #[cfg(test)]
 mod tests {
@@ -522,6 +598,14 @@ mod tests {
         std::fs::write(p.own.join("R.wav"), b"x").unwrap();
         assert_eq!(free_path(&p.own, "R", "wav"), p.own.join("R (2).wav"));
         assert_eq!(status()["ativo"], false);
+
+        // Paragem automática: só depois de ter visto a reunião, e só ao fim de 60 s sem ela.
+        let s = Duration::from_secs;
+        assert_eq!(auto_stop_reason(false, Some(s(999)), s(10)), None, "nunca houve reunião: não para");
+        assert_eq!(auto_stop_reason(true, None, s(10)), None, "a reunião ainda está aberta");
+        assert_eq!(auto_stop_reason(true, Some(s(30)), s(10)), None, "trocou de separador: espera");
+        assert!(auto_stop_reason(true, Some(s(60)), s(10)).unwrap().contains("reunião fechou"));
+        assert!(auto_stop_reason(false, None, s(4 * 3600)).unwrap().contains("4 horas"));
 
         // ler_ao_vivo: cabeçalho, só as linhas novas, e aviso quando não há nada novo.
         let t = "[00:01] Ana: a\n[00:20] Online: b\n\n[00:40] Sala: c\n";

@@ -111,6 +111,17 @@ Variáveis de ambiente (todas opcionais):
 | `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
 | `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
 
+## Paragem automática, avisos e volume (versão 0.5.0)
+
+- **Para sozinha** quando a reunião fecha: a janela do Teams, Zoom ou Meet deixa de aparecer durante 60 s (depois de ter aparecido). Sem reunião, só para ao fim de 4 horas ou quando pedir.
+- **Avisa o microfone fraco:** se o microfone não chega a 0,01 nos primeiros 45 s, o `ao-vivo.txt` e o `estado` (`ao_vivo.aviso`) dizem-no. A deteção de fala depende do ruído de fundo, por isso um microfone fraco mas limpo ainda gera texto.
+- **Não inventa texto em silêncio:** frases como "(upbeat music)" ou "Legendas pela comunidade" são descartadas, e o Whisper não tenta transcrever sons que não são fala.
+- **Balão no PC de quem grava**, ao começar e ao parar. **Quem participa da reunião tem de ser avisado pela pessoa** (o balão só aparece no PC dela).
+- **Downloads retomam:** os modelos grandes (até 1,5 GB) continuam de onde pararam, e não há limite de 30 minutos.
+- **Pedidos em paralelo:** uma tarefa longa (ex.: transcrever) já não bloqueia as outras ferramentas.
+- O `estado` mostra as pastas dos modelos (`modelos.whisper` e `modelos.separacao_de_vozes`), para conferir se há cópias duplicadas.
+- Links do Teams: só aceita `https` dos domínios da Microsoft (SharePoint, Stream, Teams).
+
 ## Limites conhecidos
 
 - Vozes muito parecidas podem juntar-se numa só pelo timbre. No canal online o nome da janela do Teams corrige isso; na sala, não há nome para corrigir.

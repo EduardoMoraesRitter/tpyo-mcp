@@ -28,8 +28,18 @@ pub const MAX_CHUNK: usize = 25 * SR;
 const SEARCH: usize = 6 * SR;
 /// Janela de medição do silêncio (0,3 s).
 const QUIET_WIN: usize = SR * 3 / 10;
-/// Abaixo disto (RMS, 0..1), uma janela de 0,5 s é silêncio.
-const VOICE_RMS: f64 = 0.01;
+/// Volume mínimo (RMS, 0..1) de uma janela de 0,5 s para contar como voz. Antes era 0,01 fixo: um
+/// microfone fraco (0,006) não passava e o texto ao vivo ficava vazio (teste de 02/12/2026).
+const MIN_RMS: f64 = 0.0015;
+/// Acima disto conta como voz, mesmo sem contraste com o ruído de fundo.
+const LOUD_RMS: f64 = 0.05;
+/// Aviso para quem usa o PC (microfone fraco). Lido pelo `estado`.
+pub static WARNING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// O aviso atual (ex.: microfone fraco), se houver.
+pub fn warning() -> Option<String> {
+    WARNING.lock().ok().and_then(|w| w.clone())
+}
 
 /// Transcreve um `.wav` 16 kHz mono e devolve as frases (tempos relativos ao início dele).
 pub type Transcriber = Box<dyn Fn(&Path) -> Result<Vec<Line>, String> + Send>;
@@ -67,7 +77,16 @@ pub fn choose_cut(chunk: &[i16], last: bool) -> Option<usize> {
 
 /// Há voz em algum meio segundo do bocado?
 pub fn has_voice(chunk: &[i16]) -> bool {
-    chunk.chunks(SR / 2).any(|w| rms(w) > VOICE_RMS)
+    let windows: Vec<f64> = chunk.chunks(SR / 2).map(rms).collect();
+    if windows.is_empty() {
+        return false;
+    }
+    let mut sorted = windows;
+    sorted.sort_by(f64::total_cmp);
+    // O ruído de fundo é o décimo percentil; a fala tem de se destacar dele, ou ser alta.
+    let floor = sorted[sorted.len() / 10];
+    let peak = sorted[sorted.len() - 1];
+    peak > MIN_RMS && (peak > floor * 2.0 || peak > LOUD_RMS)
 }
 
 /// Uma linha do ficheiro ao vivo.
@@ -98,6 +117,10 @@ struct Channel {
     source: Source,
     raw: PathBuf,
     pos: usize,
+    /// Volume máximo visto até agora (RMS por janela de 0,5 s).
+    peak: f64,
+    /// O aviso de microfone fraco já foi escrito?
+    warned: bool,
 }
 
 /// A transcrição ao vivo a correr.
@@ -117,6 +140,9 @@ impl LiveTranscript {
         transcriber: Transcriber,
     ) -> LiveTranscript {
         let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut w) = WARNING.lock() {
+            *w = None;
+        }
         let lines = Arc::new(AtomicUsize::new(0));
         let (st, ln, f) = (stop.clone(), lines.clone(), file.clone());
         let handle = std::thread::Builder::new()
@@ -129,7 +155,8 @@ impl LiveTranscript {
                 }
                 let tmp = std::env::temp_dir().join(format!("tpyo-mcp-ao-vivo-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&tmp);
-                let mut chans: Vec<Channel> = raws.into_iter().map(|(source, raw)| Channel { source, raw, pos: 0 }).collect();
+                let mut chans: Vec<Channel> =
+                    raws.into_iter().map(|(source, raw)| Channel { source, raw, pos: 0, peak: 0.0, warned: false }).collect();
                 loop {
                     let last = st.load(Ordering::SeqCst);
                     for c in chans.iter_mut() {
@@ -174,6 +201,21 @@ fn step(c: &mut Channel, last: bool, tmp: &Path, out: &Path, names: &Shared, tra
         let piece = &chunk[..cut.min(chunk.len())];
         let start = c.pos as f64 / SR as f64;
         c.pos += piece.len();
+        // Volume: se o microfone não chega a 0,01 nos primeiros 45 s, avisa no ficheiro (uma vez).
+        c.peak = c.peak.max(piece.chunks(SR / 2).map(rms).fold(0.0_f64, f64::max));
+        if !c.warned && c.source == Source::Mic && c.pos >= 45 * SR && c.peak < 0.01 {
+            c.warned = true;
+            let msg = format!(
+                "(Aviso: o microfone está muito fraco; o volume máximo até agora é {:.4}. Aproxime-se ou suba o volume de entrada, senão o texto da sala fica vazio.)",
+                c.peak
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(out) {
+                let _ = f.write_all(format!("{msg}\n").as_bytes());
+            }
+            if let Ok(mut w) = WARNING.lock() {
+                *w = Some(msg);
+            }
+        }
         if has_voice(piece) {
             let wav = tmp.join(format!("{}-{}.wav", c.source.word(), c.pos));
             let mut b = wav_header(piece.len() as u32).to_vec();
@@ -182,7 +224,8 @@ fn step(c: &mut Channel, last: bool, tmp: &Path, out: &Path, names: &Shared, tra
                 if let Ok(found) = transcriber(&wav) {
                     let snapshot: Vec<NameSample> = names.lock().map(|v| v.clone()).unwrap_or_default();
                     let mut text = String::new();
-                    for l in found.iter().filter(|l| !l.text.trim().is_empty()) {
+                    // Sem as frases que o Whisper inventa em silêncio ou em música ("(upbeat music)").
+                    for l in found.iter().filter(|l| !l.text.trim().is_empty() && !crate::whisper::is_noise(&l.text)) {
                         let (a, b) = (start + l.start, start + l.end);
                         text.push_str(&line_text(a, &live_name(c.source, &snapshot, a, b), &l.text));
                         lines.fetch_add(1, Ordering::SeqCst);
@@ -229,6 +272,11 @@ mod tests {
         // Mais de 25 s: nunca passa de 25 s.
         assert!(choose_cut(&tone(40.0), false).unwrap() <= MAX_CHUNK);
         assert!(has_voice(&tone(1.0)) && !has_voice(&quiet(5.0)));
+        // Microfone fraco (0,006) com fala alternada: conta como voz. Zumbido constante (0,003): não.
+        let weak: Vec<i16> = (0..4 * SR).map(|i| if (i / (SR / 2)) % 2 == 0 { (0.006 * 32767.0) as i16 } else { 0 }).collect();
+        let hum: Vec<i16> = vec![(0.003 * 32767.0) as i16; 4 * SR];
+        assert!(has_voice(&weak), "microfone fraco com fala");
+        assert!(!has_voice(&hum), "zumbido constante não é fala");
         // Nomes ao vivo: online pelo Teams naquele momento; sala sempre "Sala".
         let names = vec![NameSample { at: 31.0, names: vec!["Ana".into()] }, NameSample { at: 31.8, names: vec!["Ana".into()] }];
         assert_eq!(live_name(Source::System, &names, 30.0, 33.0), "Ana");

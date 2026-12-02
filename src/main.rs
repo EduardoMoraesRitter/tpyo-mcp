@@ -22,16 +22,30 @@ use std::io::{BufRead, Write};
 
 fn main() {
     let paths = tools::Paths::from_env();
+    // As respostas podem chegar fora de ordem (cada uma leva o seu id): a escrita é uma só, com trinco.
+    let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = protocol::handle(&line, &paths) {
-            let _ = writeln!(stdout, "{reply}");
-            let _ = stdout.flush();
+        // Só as chamadas de ferramentas correm em paralelo (podem demorar minutos). O resto, como
+        // o `initialize`, responde logo e na ordem em que chegou.
+        if line.contains("\"tools/call\"") {
+            let (p, out) = (paths.clone(), out.clone());
+            std::thread::spawn(move || write_reply(&out, protocol::handle(&line, &p)));
+        } else {
+            write_reply(&out, protocol::handle(&line, &paths));
+        }
+    }
+}
+
+fn write_reply(out: &std::sync::Arc<std::sync::Mutex<std::io::Stdout>>, reply: Option<String>) {
+    if let Some(reply) = reply {
+        if let Ok(mut o) = out.lock() {
+            let _ = writeln!(o, "{reply}");
+            let _ = o.flush();
         }
     }
 }

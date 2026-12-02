@@ -91,3 +91,18 @@ Pedido: "preciso que ele mostre a transcrição durante o processo e também gra
 
 - Gravar exige `confirmar: true`. Grave reuniões só com o consentimento de quem participa.
 - Nada sai do PC, exceto os downloads do whisper.cpp (GitHub) e do modelo (Hugging Face), na 1.ª vez.
+
+## Fase 5: correções do teste no PC do colega (02/12/2026)
+
+- [x] 1. Microfone fraco: a deteção de fala passou a ser relativa ao ruído de fundo (era um 0,01 fixo). Teste: microfone a 0,006 com fala conta; zumbido constante não.
+- [x] 2. Aviso de volume baixo: ao fim de 45 s, uma linha no `ao-vivo.txt` e `estado.ao_vivo.aviso`.
+- [x] 3. Gravação para sozinha: quando a reunião fecha (60 s sem a janela, depois de ter aparecido); limite de 4 h. Teste da regra (função pura).
+- [x] 4. `parar_audio` demorava 30 s: a espera pela transcrição ao vivo passou a 3 s; o resto acaba em segundo plano.
+- [x] 5. Frases inventadas em silêncio ou música: filtro `is_noise` e `-sns` no Whisper. Teste com os exemplos.
+- [x] 6. Aviso de gravação: balão no PC de quem grava, ao começar e ao parar. Quem participa tem de ser avisado pela pessoa (não há forma técnica de avisar os outros participantes).
+- [x] 7. Pedidos bloqueados: as chamadas de ferramentas correm em paralelo; `initialize` e o resto continuam na ordem.
+- [x] 8. `estado` com formatos misturados: agora tudo é `{ "ativo": ... }`.
+- [x] 9. Download com limite de 30 min: sem limite total; retoma de onde parou (`-C -`); o `.part` fica se a ligação cair.
+- [~] 10. Pasta de modelos duplicada (caminho real e virtual da app Claude): não consegui confirmar, porque é o PC do colega. O `estado` agora mostra os caminhos para conferir.
+- [x] 11. Validação do link do Teams: só https, e só domínios da Microsoft; sem utilizador no endereço. Teste com casos que devem falhar.
+- [ ] 12. Testes com som real, com duas vozes e com uma reunião real com várias pessoas: continuam por fazer (precisam de som e de uma reunião real, com autorização).
