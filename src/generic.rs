@@ -208,7 +208,12 @@ fn load_samples(mix: &Path) -> Vec<NameSample> {
         .filter_map(|v| {
             Some(NameSample {
                 at: v.get("t")?.as_f64()?,
-                names: v.get("nomes")?.as_array()?.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+                // Lista de nomes; aceita também um nome só, como texto.
+                names: match v.get("nomes")? {
+                    Value::Array(a) => a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+                    Value::String(s) if !s.trim().is_empty() => vec![s.clone()],
+                    _ => Vec::new(),
+                },
             })
         })
         .collect()
@@ -289,10 +294,12 @@ fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String,
             _ => false,
         };
         let (named, fallback) = if from_room { (&room, "Sala") } else { (&online, if mic.is_none() && sys.is_none() { "Pessoa" } else { "Online" }) };
-        named
+        let voice = named
             .as_ref()
-            .and_then(|(labels, segs)| voice_at(segs, line.start, line.end).and_then(|v| labels.get(&v).cloned()))
-            .unwrap_or_else(|| fallback.to_string())
+            .and_then(|(labels, segs)| voice_at(segs, line.start, line.end).and_then(|v| labels.get(&v).cloned()));
+        // Online: o nome que a janela mostrou naquele momento manda (ver label::pick_online).
+        let voice = if from_room { voice } else { label::pick_online(voice, label::name_at(samples, line.start, line.end)) };
+        voice.unwrap_or_else(|| fallback.to_string())
     };
     let rows: Vec<(f64, String, String)> = lines.iter().map(|l| (l.start, who(l), l.text.clone())).collect();
     let mut body = label::render(&rows);

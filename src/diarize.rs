@@ -127,9 +127,59 @@ pub fn parse_output(text: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// O sherpa-onnx não abre caminhos com acentos ("Reunião", "João"): devolve o nome curto do
+/// Windows (8.3, só ASCII) quando o caminho tem caracteres fora do ASCII. Teste real de 02/12/2026.
+pub fn ascii_path(p: &Path) -> PathBuf {
+    if p.to_string_lossy().is_ascii() {
+        return p.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: entrada terminada em zero; o Windows escreve no buffer até ao tamanho dado.
+        let n = unsafe { GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        if n > 0 && n < buf.len() {
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+            if short.to_string_lossy().is_ascii() {
+                return short;
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Uma cópia do áudio num caminho só ASCII (`%PUBLIC%`, ou a pasta temporária), apagada no fim.
+struct AsciiCopy(PathBuf);
+
+impl AsciiCopy {
+    fn of(wav: &Path) -> Result<AsciiCopy, String> {
+        let name = format!("tpyo-mcp-vozes-{}-{}.wav", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        let dirs = [std::env::var_os("PUBLIC").map(PathBuf::from), Some(std::env::temp_dir())];
+        for d in dirs.into_iter().flatten() {
+            let dst = ascii_path(&d).join(&name);
+            if dst.to_string_lossy().is_ascii() && std::fs::copy(wav, &dst).is_ok() {
+                return Ok(AsciiCopy(dst));
+            }
+        }
+        Err("não achei uma pasta sem acentos para a separação de vozes".into())
+    }
+}
+
+impl Drop for AsciiCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Separa as vozes de um `.wav` 16 kHz mono. Vazio se não houver fala.
 pub fn run(wav: &Path) -> Result<Vec<Seg>, String> {
     let (exe, seg, emb) = ensure()?;
+    let (seg, emb) = (ascii_path(&seg), ascii_path(&emb));
+    let copy = AsciiCopy::of(wav)?;
+    let wav = copy.0.as_path();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let out = quiet(
         Command::new(&exe)
@@ -198,5 +248,22 @@ mod tests {
             assert_eq!(voice_at(&segs, a, b).as_deref(), esperado, "caso: {a}–{b}");
         }
         assert!(RUNTIME_URL.contains("v1.13.8") && EMBEDDING_URL.ends_with(EMBEDDING));
+    }
+
+    #[test]
+    fn paths_with_accents_reach_the_voice_separation_without_accents() {
+        assert_eq!(ascii_path(Path::new(r"C:\a\b.wav")), PathBuf::from(r"C:\a\b.wav"), "já ASCII: igual");
+        let d = std::env::temp_dir().join(format!("tpyo-mcp-acentos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("Reunião João.wav");
+        std::fs::write(&f, b"RIFF").unwrap();
+        let copy = AsciiCopy::of(&f).unwrap();
+        let path = copy.0.clone();
+        assert!(path.to_string_lossy().is_ascii(), "{}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), b"RIFF");
+        drop(copy);
+        assert!(!path.exists(), "a cópia apaga-se");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

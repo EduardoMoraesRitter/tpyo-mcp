@@ -15,15 +15,15 @@ Decisão: transcrição local com **whisper.cpp + modelo "small"** (a recomenda�
 
 ## Itens
 
-- [ ] Captura de áudio própria (sistema + microfone), com silêncio preenchido pelo relógio (o loopback não entrega pacotes quando nada toca).
-- [ ] Mistura dos dois canais num `.wav` 16 kHz mono no fim.
-- [ ] whisper.cpp: baixar o zip e o modelo na 1.ª vez (com `.part`), correr `whisper-cli`, gravar o `.txt`.
-- [ ] Ferramentas: gravar_audio / parar_audio / transcrever sem o Tpyo; as do Tpyo avisam se ele falta.
-- [ ] Testes: mistura, reamostragem, preenchimento de silêncio, argumentos do whisper.
-- [ ] Teste real no PC do Eduardo: gravar 10 s do som do computador **sem o Tpyo** e transcrever.
-- [ ] README, release 0.3.0 (exe sem o nome do utilizador).
+- [x] Captura de áudio própria (sistema + microfone), com silêncio preenchido pelo relógio. Teste real: 10 s do som do PC → 10,1 s no .wav.
+- [x] Mistura dos dois canais num `.wav` 16 kHz mono, e cada canal em separado.
+- [x] whisper.cpp: baixou sozinho (9 MB + 465 MB) e transcreveu o áudio de teste em 25 s, com tempos (CSV).
+- [x] Ferramentas genéricas sem o Tpyo; as do Tpyo avisam se ele falta.
+- [x] Testes automáticos: 20, verdes.
+- [x] Teste real sem o Tpyo (TPYO_EXE inexistente): gravar 10 s, parar, separar vozes, transcrever. Achado: o sherpa-onnx não abre caminhos com acentos ("Reunião") → cópia para %PUBLIC% e nomes curtos 8.3.
+- [x] README e release 0.3.0 (exe de 1,5 MB, sem o nome do utilizador, 14 ferramentas).
 
-## Fase 2: quem falou (proposta de 02/12/2026, à espera do Eduardo)
+## Fase 2: quem falou (aprovada e feita em 02/12/2026)
 
 Juntar dois sinais, cada um cobre o buraco do outro:
 
@@ -41,12 +41,13 @@ Reunião híbrida (Eduardo, 02/12/2026: "tem pessoas na mesma sala e pessoas onl
 | Microfone | Quem está **na sala** com o dono do PC | Timbre → "Sala: Pessoa 1, 2…"; o dono pelo timbre, se registou a voz (`registar_minha_voz`, 15 s) |
 | Som do PC | Quem está **online** | Timbre + nome do Teams; duas vozes com o mesmo nome do Teams (sala do outro lado) → "João", "João (sala) 2" |
 
-- [ ] Gravar os dois canais também em separado (hoje só sai a mistura).
-- [ ] `registar_minha_voz`: guarda a impressão da voz do dono, para o reconhecer no microfone.
-- [ ] Diarização no MCP (download na 1.ª vez, ~40 MB), sobre cada canal.
-- [ ] Linha do tempo de nomes do Teams durante `gravar_audio` (só leitura da janela).
-- [ ] Juntar: voz → nome por sobreposição no tempo; transcrição do Whisper com os nomes.
-- [ ] Testes com linhas do tempo falsas; teste real numa reunião com autorização.
+- [x] Os dois canais em separado, com o volume a cada 100 ms (decide de que canal veio cada frase).
+- [x] `registar_minha_voz`. Teste com áudios do projeto: com a amostra sai "Eduardo"; sem ela, "Sala – Pessoa 1".
+- [x] Diarização sobre cada canal (sherpa-onnx 1.13.8, 56 MB, baixada sozinha).
+- [x] Linha do tempo de nomes (names.rs, adaptado do speakers.rs do Tpyo por um subagente). Só testada sem reunião aberta.
+- [x] Junção. Achado no teste: duas vozes parecidas juntam-se pelo timbre; no canal online o nome do Teams naquele momento passa a mandar (pick_online). Teste com 2 vozes + nomes: Ana, Bruno, Ana.
+- [x] Testes com linhas do tempo falsas.
+- [ ] Teste numa reunião real do Teams com pessoas na sala e online (com o consentimento de quem participa).
 
 ## Regras
 

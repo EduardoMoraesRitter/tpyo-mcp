@@ -79,6 +79,29 @@ pub fn label_online(segs: &[Seg], samples: &[NameSample]) -> HashMap<String, Str
     out
 }
 
+/// O nome que a janela da reunião mais mostrou a falar entre `from` e `to` (segundos).
+pub fn name_at(samples: &[NameSample], from: f64, to: f64) -> Option<String> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for s in samples.iter().filter(|s| s.at >= from - 0.4 && s.at <= to + 0.4) {
+        for n in &s.names {
+            *count.entry(n).or_default() += 1;
+        }
+    }
+    count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(n, _)| n.to_string())
+}
+
+/// Nome de uma frase do canal online. O Teams manda: se mostrou alguém a falar, é essa pessoa.
+/// O timbre só decide quando o Teams mostra o mesmo nome para vozes diferentes (a voz já se
+/// chama "João (sala) 2") ou quando não mostrou ninguém. Teste de 02/12/2026: duas vozes
+/// parecidas juntaram-se numa só pelo timbre, e só o nome do Teams as separava.
+pub fn pick_online(voice: Option<String>, teams: Option<String>) -> Option<String> {
+    match (voice, teams) {
+        (Some(v), Some(t)) if v == t || v.starts_with(&format!("{t} (sala)")) => Some(v),
+        (_, Some(t)) => Some(t),
+        (v, None) => v,
+    }
+}
+
 /// `mm:ss` (ou `h:mm:ss`).
 pub fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -154,5 +177,20 @@ mod tests {
         ]);
         assert_eq!(text, "[00:00] Eduardo: Vamos começar. Primeiro os números.\n[01:05] Ana: Já vi.\n");
         assert_eq!(clock(3725.0), "1:02:05");
+
+        // O Teams manda no canal online; o timbre só desempata o mesmo nome.
+        assert_eq!(name_at(&samples, 10.0, 14.0).as_deref(), Some("João"));
+        assert_eq!(name_at(&samples, 26.5, 27.5), None, "ninguém a falar na janela");
+        let s = |x: &str| Some(x.to_string());
+        let cases = [
+            ("vozes parecidas juntas: o Teams separa", s("Ana"), s("Bruno"), s("Bruno")),
+            ("mesmo nome: fica o rótulo da voz", s("João (sala) 2"), s("João"), s("João (sala) 2")),
+            ("o Teams não mostrou ninguém", s("Online – Pessoa 1"), None, s("Online – Pessoa 1")),
+            ("sem voz separada", None, s("Ana"), s("Ana")),
+            ("nada", None, None, None),
+        ];
+        for (nome, voz, teams, esperado) in cases {
+            assert_eq!(pick_online(voz, teams), esperado, "caso: {nome}");
+        }
     }
 }

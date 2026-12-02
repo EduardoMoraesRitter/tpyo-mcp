@@ -1,79 +1,107 @@
 # tpyo-mcp
 
-Servidor **MCP** (Model Context Protocol) pequeno, em Rust, que deixa um agente de IA (Claude Code, Claude Desktop, Cursor…) controlar as gravações de reuniões do **Tpyo**: gravar a tela e o áudio de Zoom, Teams e Meet, e ler as transcrições.
+Servidor **MCP** (Model Context Protocol) pequeno, em Rust, que deixa um agente de IA (Claude Code, Claude Desktop, Cursor…) **gravar o áudio de reuniões (Teams, Zoom, Meet) e transcrevê-lo com quem disse cada frase**, em qualquer PC com Windows. Com o **Tpyo** instalado, ganha também a gravação da tela, a reunião ao vivo e a transcrição feita pelo próprio Teams.
 
-É um exemplo para entender como um MCP funciona. O protocolo está escrito à mão em ~80 linhas (`src/protocol.rs`), só com `serde_json`.
+O protocolo MCP está escrito à mão (`src/protocol.rs`), só com `serde_json`, para se perceber como um MCP funciona.
 
-## Como funciona
+## Quem disse cada frase (reuniões híbridas)
 
-O MCP não grava nem transcreve sozinho. Ele fala com o Tpyo instalado pelos mesmos sinais que a bandeja do Tpyo usa:
+Numa reunião há quem esteja **na sala** e quem esteja **online**. O MCP trata cada grupo pelo seu canal:
+
+| Canal | Quem está lá | Como sabe quem é quem |
+|---|---|---|
+| **Microfone** | Quem está na sala, com o dono do PC | **Timbre** (separação de vozes): "Sala – Pessoa 1, 2…". O dono aparece pelo nome se registou a voz (`registar_minha_voz`) |
+| **Som do PC** | Quem está online | **Nome da janela da reunião** (quem o Teams/Zoom/Meet mostra a falar) + timbre. Se o Teams mostra o mesmo nome para vozes diferentes (várias pessoas num só portátil), fica "João" e "João (sala) 2"; sem nome, "Online – Pessoa N" |
+
+Exemplo:
+
+```
+[00:00] Eduardo: Vamos começar.
+[00:04] Sala – Pessoa 1: Eu trouxe os números.
+[00:09] Ana: Já vi o relatório.
+[00:15] João: Concordo.
+[00:18] João (sala) 2: Só uma correção…
+```
 
 ```mermaid
 flowchart LR
-    A[Agente de IA] -- JSON-RPC por stdin/stdout --> M[tpyo-mcp]
-    M -- "tpyo.exe --record-screen / --record-audio" --> T[Tpyo]
-    M -- "escreve screen-rec.stop / audio-rec.stop" --> S[(pasta de estado<br>%LOCALAPPDATA%\tpyo)]
-    T -- "cria/apaga *.state, escreve screen-rec.last" --> S
-    M -- lê --> S
-    T -- grava .txt --> R[(Transcrições\Reuniões)]
-    M -- lê --> R
+    M[Microfone] --> R1[.microfone.wav]
+    S[Som do PC] --> R2[.sistema.wav]
+    J[Janela do Teams/Zoom/Meet] -- quem fala, a cada ~0,8 s --> N[.nomes.json]
+    R1 & R2 --> W[Whisper: frases com tempos]
+    R1 --> D1[timbre da sala + voz do dono]
+    R2 --> D2[timbre online]
+    W & D1 & D2 & N --> T[.txt com os nomes]
 ```
+
+## Ferramentas
+
+**Em qualquer PC com Windows (sem o Tpyo):**
 
 | Ferramenta | O que faz |
 |---|---|
-| `estado` | O que está a gravar agora (tela, áudio, reunião ao vivo) e há quanto tempo |
-| `gravar_tela` | Começa a gravar a tela com o som do computador. Com uma reunião aberta, grava só a janela dela. Exige `confirmar: true` |
-| `parar_tela` | Para e devolve o caminho do `.mp4` (imagem + som) |
-| `gravar_audio` / `parar_audio` | O mesmo, só com o áudio. Exige `confirmar: true` |
-| `listar_reunioes` | As transcrições mais recentes (nome, há quantas horas, tamanho) |
-| `ler_transcricao` | O texto de uma transcrição (até 200 KB), pelo nome |
-| `ultimo_video` | O caminho do último vídeo gravado |
-| `iniciar_reuniao` | Grava o áudio da reunião (Teams, Zoom, Meet) e **transcreve ao vivo** na janela "Reunião ao vivo" do Tpyo. Exige `confirmar: true` |
-| `parar_reuniao` | Para a gravação e devolve o nome da transcrição |
-| `transcricao_do_teams` | Busca a **transcrição feita pelo próprio Teams**, a partir do link da gravação (SharePoint ou Stream). **Se a transcrição do Teams não estava ligada**, baixa o vídeo da gravação e transcreve pela voz; o campo `how` diz qual foi o caminho. Pode pedir para entrar na conta Microsoft |
-| `transcrever_arquivo` | Transcreve no próprio computador um áudio ou vídeo gravado (por exemplo o `tela.mp4`) |
+| `gravar_audio` | Grava o som do PC e, se `microfone: true` (padrão), o microfone. Segue a janela da reunião para os nomes. Exige `confirmar: true` |
+| `parar_audio` | Para, grava os `.wav` e transcreve com os nomes (se `transcrever` não for `false`) |
+| `registar_minha_voz` | Grava 15 s da voz do dono, para o reconhecer na sala. Exige `confirmar: true` |
+| `transcrever` | Transcreve um áudio (`.wav`, `.mp3`, `.flac`, `.ogg`). Numa gravação deste MCP, refaz com os canais e os nomes |
+| `estado` | O que está a gravar agora |
+| `listar_reunioes` / `ler_transcricao` | As transcrições mais recentes e o texto de cada uma |
 
-As transcrições (`iniciar_reuniao`, `transcricao_do_teams`, `transcrever_arquivo`) gravam um `.txt` em `Transcrições\Reuniões` e, se `nota` não for `false`, a nota no Obsidian.
+**Só com o Tpyo instalado** (sem ele, dizem o que usar em vez delas): `gravar_tela`, `parar_tela`, `ultimo_video`, `iniciar_reuniao`, `parar_reuniao`, `transcricao_do_teams` (com reserva pela voz quando o Teams não transcreveu) e `transcrever_arquivo`.
+
+## O que se baixa na primeira vez
+
+Com o `curl.exe` e o `tar.exe` que já vêm com o Windows 10 e 11:
+
+| O quê | De onde | Tamanho | Pasta |
+|---|---|---|---|
+| whisper.cpp (`whisper-cli.exe`) | GitHub ggml-org/whisper.cpp, versão fixa `b5907` | 9 MB | `%LOCALAPPDATA%\tpyo-mcp\whisper` |
+| Modelo Whisper "small" | Hugging Face ggerganov/whisper.cpp | 465 MB | idem |
+| Separação de vozes (sherpa-onnx 1.13.8, pyannote 3.0, WeSpeaker ResNet34) | GitHub k2-fsa/sherpa-onnx | 56 MB | `%LOCALAPPDATA%\tpyo-mcp\diarization` |
+
+Depois disso, tudo corre no PC: nenhum áudio nem texto sai da máquina.
 
 ## Regras de segurança
 
-- **Gravar exige `confirmar: true`.** O agente só grava quando a pessoa pede. Grave reuniões só com o consentimento de quem participa.
-- `ler_transcricao` só aceita um nome de ficheiro dentro da pasta das reuniões (sem `..`, `/`, `\`, `:`).
-- Nada sai do computador. O stderr só diz o nome da ferramenta e se correu bem; nunca texto de reuniões.
+- **Gravar exige `confirmar: true`.** O agente só grava quando a pessoa pede. **Grave reuniões só com o consentimento de quem participa.**
+- A leitura da janela da reunião é só leitura (UI Automation). Os nomes ficam no `.nomes.json` ao lado da gravação; nunca vão para o stderr.
+- `ler_transcricao` só aceita um nome de ficheiro dentro das pastas das reuniões (sem `..`, `/`, `\`, `:`).
 
 ## Instalar
 
-Precisa do Tpyo instalado (Windows).
-
-**Sem compilar (recomendado):** baixe o `tpyo-mcp.exe` (1 MB) da página de [Releases](https://github.com/EduardoMoraesRitter/tpyo-mcp/releases/latest). Não precisa do Rust nem do Cargo. Ponha-o numa pasta sua, por exemplo `C:\Ferramentas\tpyo-mcp.exe`.
-
-Conferir o ficheiro (o valor tem de ser igual ao do `SHA256SUMS.txt` da release):
+**Sem compilar (recomendado):** baixe o `tpyo-mcp.exe` da página de [Releases](https://github.com/EduardoMoraesRitter/tpyo-mcp/releases/latest). Não precisa do Rust nem do Cargo. Ponha-o numa pasta sua, por exemplo `C:\Ferramentas\tpyo-mcp.exe`, e confira o ficheiro com o `SHA256SUMS.txt` da release:
 
 ```powershell
 Get-FileHash C:\Ferramentas\tpyo-mcp.exe
 ```
 
-**Compilar você mesmo** (precisa do Rust):
+**Ligar ao Claude Code:**
 
 ```powershell
-cargo build --release
+claude mcp add tpyo --env TPYO_MCP_NOME="O seu nome" -- "C:\Ferramentas\tpyo-mcp.exe"
 ```
 
-Configuração por variáveis de ambiente (todas opcionais):
+Depois, por exemplo: *"grava o áudio desta reunião"*, *"para e transcreve"*, *"o que se decidiu na última reunião?"*. Da primeira vez, *"regista a minha voz"* (fale normalmente durante 15 s).
 
-| Variável | Padrão |
-|---|---|
-| `TPYO_EXE` | `tpyo.exe` (no `PATH`) |
-| `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` |
-| `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` |
+**Compilar você mesmo** (precisa do Rust): `cargo build --release`.
 
-### Claude Code
+Variáveis de ambiente (todas opcionais):
 
-```powershell
-claude mcp add tpyo --env TPYO_EXE="C:\caminho\para\tpyo.exe" -- "C:\caminho\para\tpyo-mcp.exe"
-```
+| Variável | Padrão | Para quê |
+|---|---|---|
+| `TPYO_MCP_NOME` | `Eu` | O seu nome nas transcrições |
+| `TPYO_MCP_DIR` | `Documentos\tpyo-mcp` | Pasta das gravações e transcrições |
+| `TPYO_MCP_LANG` | `auto` | Língua do Whisper (`pt`, `en`…) |
+| `TPYO_MCP_WHISPER_MODEL` | `small` | Modelo do Whisper (`base` é mais rápido, `medium` mais preciso) |
+| `TPYO_EXE` | `tpyo.exe` (no `PATH`) | O Tpyo, se estiver instalado |
+| `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
+| `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
 
-Depois, por exemplo: *"o Tpyo está a gravar?"*, *"lista as minhas últimas reuniões"*, *"o que se decidiu na última reunião?"*.
+## Limites conhecidos
+
+- Vozes muito parecidas podem juntar-se numa só pelo timbre. No canal online o nome da janela do Teams corrige isso; na sala, não há nome para corrigir.
+- A janela da reunião tem de estar aberta (pode estar por baixo de outras) para os nomes. Se a Microsoft mudar o desenho do Teams, a leitura pode precisar de ajuste.
+- Uma reunião de 1 h leva uns 10 a 20 minutos a transcrever sem placa de vídeo.
 
 ## Testes
 
@@ -81,13 +109,7 @@ Depois, por exemplo: *"o Tpyo está a gravar?"*, *"lista as minhas últimas reun
 cargo test
 ```
 
-Os testes usam pastas temporárias e um "Tpyo falso" (uma thread que apaga o estado quando vê o pedido de parar). Não gravam nada.
-
-Teste à mão pelo protocolo:
-
-```powershell
-'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"estado","arguments":{}}}' | .\target\release\tpyo-mcp.exe
-```
+Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes inventadas. Não gravam nada.
 
 ## Licença
 
