@@ -68,7 +68,7 @@ pub fn list() -> Value {
           "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
         { "name": "parar_reuniao", "description": "Para a gravação e a transcrição ao vivo e devolve o nome da transcrição (para ler_transcricao).",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "transcricao_do_teams", "description": "Busca a transcrição que o próprio Teams fez de uma reunião gravada, a partir do link da gravação (SharePoint ou Stream). Pode abrir uma janela para entrar na conta Microsoft. Grava o .txt e, se nota=true, a nota no Obsidian.",
+        { "name": "transcricao_do_teams", "description": "Busca a transcrição que o próprio Teams fez de uma reunião gravada, a partir do link da gravação (SharePoint ou Stream). Se a transcrição do Teams não estava ligada nessa reunião, baixa o vídeo da gravação e transcreve pela voz (o campo how diz qual foi o caminho). Pode abrir uma janela para entrar na conta Microsoft. Grava o .txt e, se nota=true, a nota no Obsidian.",
           "inputSchema": { "type": "object", "properties": {
               "link": { "type": "string", "description": "Link da gravação da reunião do Teams (SharePoint/Stream)." },
               "nota": { "type": "boolean", "default": true, "description": "Criar também a nota no Obsidian." } },
@@ -309,7 +309,8 @@ fn teams_transcript(p: &Paths, args: &Value) -> Result<String, String> {
     if args.get("nota").and_then(Value::as_bool) == Some(false) {
         a.push("--no-note");
     }
-    run_tpyo(p, &a, Duration::from_secs(15 * 60))
+    // Sem transcrição do Teams, o Tpyo baixa o vídeo e transcreve pela voz: pode levar muito.
+    run_tpyo(p, &a, Duration::from_secs(90 * 60))
 }
 
 fn transcribe_file(p: &Paths, args: &Value) -> Result<String, String> {

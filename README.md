@@ -30,7 +30,7 @@ flowchart LR
 | `ultimo_video` | O caminho do último vídeo gravado |
 | `iniciar_reuniao` | Grava o áudio da reunião (Teams, Zoom, Meet) e **transcreve ao vivo** na janela "Reunião ao vivo" do Tpyo. Exige `confirmar: true` |
 | `parar_reuniao` | Para a gravação e devolve o nome da transcrição |
-| `transcricao_do_teams` | Busca a **transcrição feita pelo próprio Teams**, a partir do link da gravação (SharePoint ou Stream). Pode pedir para entrar na conta Microsoft |
+| `transcricao_do_teams` | Busca a **transcrição feita pelo próprio Teams**, a partir do link da gravação (SharePoint ou Stream). **Se a transcrição do Teams não estava ligada**, baixa o vídeo da gravação e transcreve pela voz; o campo `how` diz qual foi o caminho. Pode pedir para entrar na conta Microsoft |
 | `transcrever_arquivo` | Transcreve no próprio computador um áudio ou vídeo gravado (por exemplo o `tela.mp4`) |
 
 As transcrições (`iniciar_reuniao`, `transcricao_do_teams`, `transcrever_arquivo`) gravam um `.txt` em `Transcrições\Reuniões` e, se `nota` não for `false`, a nota no Obsidian.
