@@ -5,7 +5,10 @@
 //! O stdout é só do protocolo; mensagens para pessoas vão para o stderr.
 
 mod audio;
+mod diarize;
 mod generic;
+mod label;
+mod names_bridge;
 mod protocol;
 mod tools;
 mod whisper;

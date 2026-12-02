@@ -74,9 +74,11 @@ pub fn list() -> Value {
               "confirmar": confirm,
               "microfone": { "type": "boolean", "default": true, "description": "Gravar também o microfone deste PC." } },
             "required": ["confirmar"] } },
-        { "name": "parar_audio", "description": "Para a gravação do áudio e grava o .wav. Se transcrever=true (padrão), transcreve no próprio PC com o Whisper e devolve o nome da transcrição (para ler_transcricao). A primeira transcrição baixa o Whisper e o modelo (~500 MB).",
+        { "name": "parar_audio", "description": "Para a gravação do áudio e grava o .wav. Se transcrever=true (padrão), transcreve no próprio PC com o Whisper e escreve quem disse cada frase: quem está na sala (microfone, separado pelo timbre; o dono pelo nome, se registou a voz) e quem está online (som do PC, com os nomes do Teams/Zoom/Meet). Devolve o nome da transcrição (para ler_transcricao). A primeira vez baixa o Whisper e a separação de vozes (~550 MB).",
           "inputSchema": { "type": "object", "properties": {
               "transcrever": { "type": "boolean", "default": true } } } },
+        { "name": "registar_minha_voz", "description": "Grava 15 s só do microfone com a voz de quem usa o PC (a pessoa deve falar normalmente), para a reconhecer nas próximas gravações. Substitui a amostra anterior.",
+          "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
         { "name": "transcrever", "description": "Transcreve no próprio PC, com o Whisper, um áudio (.wav, .mp3, .flac, .ogg). Sem caminho, usa a última gravação de gravar_audio. Funciona sem o Tpyo.",
           "inputSchema": { "type": "object", "properties": {
               "caminho": { "type": "string", "description": "Caminho completo do áudio (opcional)." } } } },
@@ -110,6 +112,7 @@ pub fn call(name: &str, args: &Value, p: &Paths) -> Option<Result<String, String
         "gravar_audio" => crate::generic::start(p, args),
         "parar_audio" => crate::generic::stop(p, args),
         "transcrever" => crate::generic::transcribe(p, args),
+        "registar_minha_voz" => crate::generic::register_voice(p, args),
         "listar_reunioes" => list_meetings(p, args),
         "ler_transcricao" => read_transcript(p, args),
         // Estas precisam do Tpyo instalado neste PC.

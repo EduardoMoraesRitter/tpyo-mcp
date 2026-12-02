@@ -101,12 +101,36 @@ pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
 /// Os argumentos do `whisper-cli` para transcrever `audio` e gravar `<saida>.txt`.
 pub fn args(model: &Path, audio: &Path, out_base: &Path, lang: &str, threads: usize) -> Vec<std::ffi::OsString> {
     let mut v: Vec<std::ffi::OsString> = vec!["-m".into(), model.into(), "-f".into(), audio.into(), "-l".into(), lang.into()];
-    v.extend(["-otxt".into(), "-of".into(), out_base.into(), "-np".into(), "-t".into(), threads.to_string().into()]);
+    v.extend(["-ocsv".into(), "-of".into(), out_base.into(), "-np".into(), "-t".into(), threads.to_string().into()]);
     v
 }
 
-/// Transcreve `audio` (.wav, .mp3, .flac, .ogg) e grava `<out_base>.txt`. Devolve o texto.
-pub fn transcribe(audio: &Path, out_base: &Path) -> Result<String, String> {
+/// Uma frase do Whisper: de `start` a `end` (segundos).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// Lê o `.csv` do whisper-cli: `start,end,text` em milissegundos, texto entre aspas.
+pub fn parse_csv(csv: &str) -> Vec<Line> {
+    csv.lines()
+        .filter_map(|l| {
+            let (a, rest) = l.split_once(',')?;
+            let (b, text) = rest.split_once(',')?;
+            let start = a.trim().parse::<f64>().ok()? / 1000.0;
+            let end = b.trim().parse::<f64>().ok()? / 1000.0;
+            let t = text.trim();
+            let t = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(t).replace("\"\"", "\"");
+            let t = t.trim().to_string();
+            (!t.is_empty()).then_some(Line { start, end, text: t })
+        })
+        .collect()
+}
+
+/// Transcreve `audio` (.wav, .mp3, .flac, .ogg) e devolve as frases com os tempos.
+pub fn transcribe(audio: &Path, out_base: &Path) -> Result<Vec<Line>, String> {
     let (cli, model) = ensure()?;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let out = quiet(Command::new(&cli).args(args(&model, audio, out_base, &language(), threads)))
@@ -117,8 +141,10 @@ pub fn transcribe(audio: &Path, out_base: &Path) -> Result<String, String> {
         let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erro sem mensagem");
         return Err(format!("o whisper falhou: {}", line.trim()));
     }
-    let txt = out_base.with_extension("txt");
-    std::fs::read_to_string(&txt).map_err(|_| "o whisper acabou sem escrever o .txt".to_string())
+    let csv_path = out_base.with_extension("csv");
+    let csv = std::fs::read_to_string(&csv_path).map_err(|_| "o whisper acabou sem escrever o .csv".to_string())?;
+    let _ = std::fs::remove_file(&csv_path);
+    Ok(parse_csv(&csv))
 }
 
 #[cfg(test)]
@@ -131,7 +157,15 @@ mod tests {
         assert!(BIN_URL.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/"));
         let a = args(Path::new("m.bin"), Path::new("r.wav"), Path::new("r"), "pt", 4);
         let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert_eq!(a, ["-m", "m.bin", "-f", "r.wav", "-l", "pt", "-otxt", "-of", "r", "-np", "-t", "4"]);
+        assert_eq!(a, ["-m", "m.bin", "-f", "r.wav", "-l", "pt", "-ocsv", "-of", "r", "-np", "-t", "4"]);
+        let csv = "start,end,text\n0,3480,\" Bom dia, Pedro.\"\n3480,5000,\" Ele disse \"\"ok\"\".\"\n5000,5100,\"\"\n";
+        assert_eq!(
+            parse_csv(csv),
+            vec![
+                Line { start: 0.0, end: 3.48, text: "Bom dia, Pedro.".into() },
+                Line { start: 3.48, end: 5.0, text: "Ele disse \"ok\".".into() },
+            ]
+        );
 
         // O whisper-cli é achado em subpastas (o zip traz "Release\").
         let d = std::env::temp_dir().join(format!("tpyo-mcp-whisper-{}", std::process::id()));

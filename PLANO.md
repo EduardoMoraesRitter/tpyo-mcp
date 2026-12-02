@@ -23,6 +23,31 @@ Decisão: transcrição local com **whisper.cpp + modelo "small"** (a recomenda�
 - [ ] Teste real no PC do Eduardo: gravar 10 s do som do computador **sem o Tpyo** e transcrever.
 - [ ] README, release 0.3.0 (exe sem o nome do utilizador).
 
+## Fase 2: quem falou (proposta de 02/12/2026, à espera do Eduardo)
+
+Juntar dois sinais, cada um cobre o buraco do outro:
+
+| Sinal | Dá | Falha quando |
+|---|---|---|
+| **Timbre** (diarização: sherpa-onnx + pyannote + WeSpeaker, os mesmos modelos do Tpyo) | "Pessoa 1, 2, 3…" por voz | Não sabe os nomes |
+| **Teams** (UI Automation: quem está a falar na janela, como o `speakers.rs` do Tpyo) | O nome real e a hora | Várias pessoas na mesma sala com um só computador aparecem com um nome só |
+
+Junção: durante a gravação, guardar a linha do tempo "quem o Teams mostra a falar". No fim, a diarização separa as vozes; cada voz recebe o nome do Teams com que mais coincide no tempo. Vozes que nunca coincidem com um nome ficam "Pessoa da sala 1, 2…".
+
+Reunião híbrida (Eduardo, 02/12/2026: "tem pessoas na mesma sala e pessoas online, precisa ter as duas opções"): separar **cada canal à parte**.
+
+| Canal | Quem está lá | Como se nomeia |
+|---|---|---|
+| Microfone | Quem está **na sala** com o dono do PC | Timbre → "Sala: Pessoa 1, 2…"; o dono pelo timbre, se registou a voz (`registar_minha_voz`, 15 s) |
+| Som do PC | Quem está **online** | Timbre + nome do Teams; duas vozes com o mesmo nome do Teams (sala do outro lado) → "João", "João (sala) 2" |
+
+- [ ] Gravar os dois canais também em separado (hoje só sai a mistura).
+- [ ] `registar_minha_voz`: guarda a impressão da voz do dono, para o reconhecer no microfone.
+- [ ] Diarização no MCP (download na 1.ª vez, ~40 MB), sobre cada canal.
+- [ ] Linha do tempo de nomes do Teams durante `gravar_audio` (só leitura da janela).
+- [ ] Juntar: voz → nome por sobreposição no tempo; transcrição do Whisper com os nomes.
+- [ ] Testes com linhas do tempo falsas; teste real numa reunião com autorização.
+
 ## Regras
 
 - Gravar exige `confirmar: true`. Grave reuniões só com o consentimento de quem participa.

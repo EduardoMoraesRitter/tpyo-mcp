@@ -1,18 +1,41 @@
 //! As ferramentas que funcionam em qualquer PC com Windows, sem o Tpyo:
-//! `gravar_audio`, `parar_audio` e `transcrever`.
+//! `gravar_audio`, `parar_audio`, `transcrever` e `registar_minha_voz`.
 //!
 //! A gravação vive dentro deste processo (o servidor MCP fica aberto enquanto o agente o usa).
-//! Os ficheiros vão para `Documentos\tpyo-mcp` (ou `TPYO_MCP_DIR`): `Reunião <data hora>.wav` e
-//! o `.txt` da transcrição ao lado.
+//! Ficheiros em `Documentos\tpyo-mcp` (ou `TPYO_MCP_DIR`):
+//! - `Reunião <data hora>.wav` (a mistura), `.microfone.wav` e `.sistema.wav` (cada canal);
+//! - `Reunião <data hora>.nomes.json` (quem a janela da reunião mostrou a falar);
+//! - `Reunião <data hora>.txt` (a transcrição com os nomes);
+//! - `minha-voz.wav` (a amostra da voz do dono, para o reconhecer na sala).
 
-use crate::audio::Recording;
+use crate::audio::{Channel, Finished, RATE, Recording, Source, energy_between, wav_header};
+use crate::diarize::{self, Seg, voice_at};
+use crate::label::{self, NameSample};
 use crate::tools::Paths;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-static CURRENT: Mutex<Option<Recording>> = Mutex::new(None);
+/// Segundos da amostra da voz do dono.
+const OWNER_SECS: u64 = 15;
+
+struct Live {
+    rec: Recording,
+    names_stop: Arc<AtomicBool>,
+    names: Option<JoinHandle<Vec<NameSample>>>,
+}
+
+static CURRENT: Mutex<Option<Live>> = Mutex::new(None);
 static LAST_WAV: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Nome do dono nas transcrições (`TPYO_MCP_NOME`, por omissão "Eu").
+fn owner_name() -> String {
+    std::env::var("TPYO_MCP_NOME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Eu".into())
+}
 
 /// Data e hora locais para o nome do ficheiro: `2026-12-02 08h05`.
 fn stamp() -> String {
@@ -37,12 +60,22 @@ pub fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (2..1000).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
+/// A amostra da voz do dono.
+fn owner_sample(p: &Paths) -> PathBuf {
+    p.own.join("minha-voz.wav")
+}
+
+/// A linha do tempo de quem a janela da reunião mostra a falar (Teams, Zoom, Meet).
+fn start_names_watch(started: std::time::Instant, stop: Arc<AtomicBool>) -> Option<JoinHandle<Vec<NameSample>>> {
+    crate::names_bridge::watch(started, stop)
+}
+
 pub fn status() -> Value {
     match CURRENT.lock().ok().as_deref().and_then(|c| c.as_ref()) {
-        Some(r) => json!({
+        Some(l) => json!({
             "ativo": true,
-            "ha_segundos": r.started.elapsed().as_secs(),
-            "fontes": r.sources.iter().map(|s| s.word()).collect::<Vec<_>>(),
+            "ha_segundos": l.rec.started.elapsed().as_secs(),
+            "fontes": l.rec.sources.iter().map(|s| s.word()).collect::<Vec<_>>(),
         }),
         None => json!({ "ativo": false }),
     }
@@ -59,35 +92,70 @@ pub fn start(p: &Paths, args: &Value) -> Result<String, String> {
     std::fs::create_dir_all(&p.own).map_err(|e| format!("Não consegui criar {}: {e}", p.own.display()))?;
     let wav = free_path(&p.own, &format!("Reunião {}", stamp()), "wav");
     let with_mic = args.get("microfone").and_then(Value::as_bool).unwrap_or(true);
-    let rec = Recording::start(wav, with_mic)?;
+    let sources: Vec<Source> = if with_mic { vec![Source::System, Source::Mic] } else { vec![Source::System] };
+    let rec = Recording::start(wav, &sources)?;
     let fontes: Vec<&str> = rec.sources.iter().map(|s| s.word()).collect();
+    let names_stop = Arc::new(AtomicBool::new(false));
+    let names = start_names_watch(rec.started, names_stop.clone());
     let msg = format!(
-        "A gravar o áudio ({}). Para parar e transcrever: parar_audio.{}",
+        "A gravar o áudio ({}){}. Para parar e transcrever: parar_audio.{}",
         fontes.join(" + "),
+        if names.is_some() { ", e a seguir quem a janela da reunião mostra a falar" } else { "" },
         if with_mic && fontes.len() == 1 { " O microfone não abriu: só o som do computador." } else { "" }
     );
-    *cur = Some(rec);
+    *cur = Some(Live { rec, names_stop, names });
     Ok(msg)
 }
 
 pub fn stop(p: &Paths, args: &Value) -> Result<String, String> {
-    let rec = CURRENT.lock().map_err(|_| "estado da gravação estragado".to_string())?.take();
-    let Some(rec) = rec else {
+    let live = CURRENT.lock().map_err(|_| "estado da gravação estragado".to_string())?.take();
+    let Some(live) = live else {
         return Err("Não há gravação de áudio a correr.".into());
     };
-    let wav = rec.wav.clone();
-    let secs = rec.finish()?;
+    live.names_stop.store(true, Ordering::SeqCst);
+    let samples = live.names.and_then(|h| h.join().ok()).unwrap_or_default();
+    let done = live.rec.finish()?;
+    save_samples(&done.mix, &samples);
     if let Ok(mut last) = LAST_WAV.lock() {
-        *last = Some(wav.clone());
+        *last = Some(done.mix.clone());
     }
-    let mut msg = format!("Gravação parada: {:.0} s, em {}.", secs, wav.display());
+    let mut msg = format!("Gravação parada: {:.0} s, em {}.", done.secs, done.mix.display());
     if args.get("transcrever").and_then(Value::as_bool).unwrap_or(true) {
-        match transcribe_path(p, &wav) {
-            Ok(txt) => msg.push_str(&format!(" Transcrição: {txt} (use ler_transcricao).")),
+        match process(p, &done, &samples) {
+            Ok(txt) => msg.push_str(&format!(" Transcrição com os nomes: {txt} (use ler_transcricao).")),
             Err(e) => msg.push_str(&format!(" Não transcrevi: {e}. Pode tentar de novo com transcrever.")),
         }
     }
     Ok(msg)
+}
+
+/// Grava 15 s só do microfone e guarda como a voz do dono (substitui a anterior).
+pub fn register_voice(p: &Paths, args: &Value) -> Result<String, String> {
+    if args.get("confirmar").and_then(Value::as_bool) != Some(true) {
+        return Err("Não gravei: é preciso confirmar=true. A pessoa deve falar normalmente durante 15 s.".into());
+    }
+    if CURRENT.lock().map(|c| c.is_some()).unwrap_or(true) {
+        return Err("Há uma gravação a correr: pare-a antes de registar a voz.".into());
+    }
+    std::fs::create_dir_all(&p.own).map_err(|e| e.to_string())?;
+    let tmp = p.own.join("minha-voz-nova.wav");
+    let rec = Recording::start(tmp.clone(), &[Source::Mic])?;
+    std::thread::sleep(Duration::from_secs(OWNER_SECS));
+    let done = rec.finish()?;
+    for c in &done.channels {
+        let _ = std::fs::remove_file(&c.wav);
+    }
+    let loud = done.channels.first().map(|c| c.energy.iter().filter(|&&e| e > 0.01).count()).unwrap_or(0);
+    if loud < 30 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Quase não ouvi voz no microfone. Tente de novo, a falar durante os 15 s.".into());
+    }
+    std::fs::rename(&tmp, owner_sample(p)).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Voz registada ({OWNER_SECS} s, {:.1} s com fala). Nas próximas gravações, a sua voz no microfone aparece como \"{}\".",
+        loud as f64 / 10.0,
+        owner_name()
+    ))
 }
 
 /// Formatos que o `whisper-cli` lê sem o FFmpeg.
@@ -99,11 +167,7 @@ pub fn transcribe(p: &Paths, args: &Value) -> Result<String, String> {
     let given = args.get("caminho").and_then(Value::as_str).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty());
     let path = match given {
         Some(s) => PathBuf::from(s),
-        None => LAST_WAV
-            .lock()
-            .ok()
-            .and_then(|l| l.clone())
-            .ok_or("Não há gravação recente: indique o caminho do áudio.")?,
+        None => LAST_WAV.lock().ok().and_then(|l| l.clone()).ok_or("Não há gravação recente: indique o caminho do áudio.")?,
     };
     if !path.is_file() {
         return Err(format!("Não encontrei o ficheiro \"{}\".", path.display()));
@@ -111,17 +175,131 @@ pub fn transcribe(p: &Paths, args: &Value) -> Result<String, String> {
     if !audio_ok(&path) {
         return Err("O Whisper deste MCP lê .wav, .mp3, .flac e .ogg. Para vídeo (.mp4) use transcrever_arquivo, que precisa do Tpyo.".into());
     }
-    let txt = transcribe_path(p, &path)?;
+    // Uma gravação deste MCP: refaz com os canais e os nomes guardados.
+    let channels: Vec<Channel> = [Source::System, Source::Mic]
+        .into_iter()
+        .filter_map(|s| {
+            let wav = path.with_extension(format!("{}.wav", s.word()));
+            let energy = read_wav(&wav).map(|x| crate::audio::energy(&x))?;
+            Some(Channel { source: s, wav, energy })
+        })
+        .collect();
+    let done = Finished { mix: path.clone(), secs: 0.0, channels };
+    let txt = process(p, &done, &load_samples(&path))?;
     Ok(format!("Transcrição: {txt} (use ler_transcricao)."))
 }
 
-/// Transcreve e grava o `.txt` em `Documentos\tpyo-mcp`. Devolve o nome do `.txt`.
-fn transcribe_path(p: &Paths, audio: &Path) -> Result<String, String> {
+fn samples_path(mix: &Path) -> PathBuf {
+    mix.with_extension("nomes.json")
+}
+
+fn save_samples(mix: &Path, samples: &[NameSample]) {
+    if samples.is_empty() {
+        return;
+    }
+    let v: Vec<Value> = samples.iter().map(|s| json!({ "t": s.at, "nomes": s.names })).collect();
+    let _ = std::fs::write(samples_path(mix), Value::Array(v).to_string());
+}
+
+fn load_samples(mix: &Path) -> Vec<NameSample> {
+    let Ok(text) = std::fs::read_to_string(samples_path(mix)) else { return Vec::new() };
+    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    a.iter()
+        .filter_map(|v| {
+            Some(NameSample {
+                at: v.get("t")?.as_f64()?,
+                names: v.get("nomes")?.as_array()?.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+            })
+        })
+        .collect()
+}
+
+/// As amostras de um `.wav` 16 kHz mono deste MCP (salta o cabeçalho de 44 bytes).
+fn read_wav(path: &Path) -> Option<Vec<i16>> {
+    let b = std::fs::read(path).ok()?;
+    (b.len() >= 44 && &b[..4] == b"RIFF").then(|| b[44..].chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect())
+}
+
+fn write_wav(path: &Path, samples: &[i16]) -> std::io::Result<()> {
+    let mut b = wav_header(samples.len() as u32).to_vec();
+    b.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, b)
+}
+
+/// Vozes do microfone; se houver amostra do dono, junta-a no início para saber qual é a dele.
+/// Devolve (trechos, voz do dono).
+fn diarize_room(p: &Paths, mic: &Path) -> Result<(Vec<Seg>, Option<String>), String> {
+    let sample = owner_sample(p);
+    let (Some(own), Some(room)) = (read_wav(&sample), read_wav(mic)) else {
+        return Ok((diarize::run(mic)?, None));
+    };
+    let lead = own.len() as f64 / RATE as f64 + 1.0;
+    let mut joined = own.clone();
+    joined.extend(std::iter::repeat_n(0i16, RATE as usize));
+    joined.extend(room);
+    let tmp = mic.with_extension("com-dono.wav");
+    write_wav(&tmp, &joined).map_err(|e| e.to_string())?;
+    let segs = diarize::run(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let segs = segs?;
+    let owner = voice_at(&segs, 0.0, lead - 1.0);
+    let shifted = segs
+        .into_iter()
+        .filter(|s| s.end > lead)
+        .map(|s| Seg { start: (s.start - lead).max(0.0), end: s.end - lead, speaker: s.speaker })
+        .collect();
+    Ok((shifted, owner))
+}
+
+/// Transcreve a mistura, separa as vozes de cada canal, dá-lhes nome e grava o `.txt`.
+fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String, String> {
     std::fs::create_dir_all(&p.own).map_err(|e| e.to_string())?;
-    let stem = audio.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "audio".into());
+    let stem = done.mix.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "audio".into());
     let txt = free_path(&p.own, &stem, "txt");
-    let base = txt.with_extension("");
-    crate::whisper::transcribe(audio, &base)?;
+    let lines = crate::whisper::transcribe(&done.mix, &txt.with_extension(""))?;
+    let channel = |s: Source| done.channels.iter().find(|c| c.source == s);
+    let (mic, sys) = (channel(Source::Mic), channel(Source::System));
+    // Vozes por canal. Se a separação falhar, segue sem ela (só "Sala" / "Online").
+    let mut notes = Vec::new();
+    let room = match mic {
+        Some(c) => match diarize_room(p, &c.wav) {
+            Ok((segs, owner)) => Some((label::label_room(&segs, owner.as_deref(), &owner_name()), segs)),
+            Err(e) => {
+                notes.push(format!("sem separação de vozes na sala ({e})"));
+                None
+            }
+        },
+        None => None,
+    };
+    let online = match sys {
+        Some(c) => match diarize::run(&c.wav) {
+            Ok(segs) => Some((label::label_online(&segs, samples), segs)),
+            Err(e) => {
+                notes.push(format!("sem separação de vozes online ({e})"));
+                None
+            }
+        },
+        None => None,
+    };
+    let who = |line: &crate::whisper::Line| -> String {
+        // De que canal veio a frase: o mais alto nesse intervalo.
+        let from_room = match (mic, sys) {
+            (Some(m), Some(s)) => energy_between(&m.energy, line.start, line.end) > energy_between(&s.energy, line.start, line.end),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let (named, fallback) = if from_room { (&room, "Sala") } else { (&online, if mic.is_none() && sys.is_none() { "Pessoa" } else { "Online" }) };
+        named
+            .as_ref()
+            .and_then(|(labels, segs)| voice_at(segs, line.start, line.end).and_then(|v| labels.get(&v).cloned()))
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let rows: Vec<(f64, String, String)> = lines.iter().map(|l| (l.start, who(l), l.text.clone())).collect();
+    let mut body = label::render(&rows);
+    if !notes.is_empty() {
+        body.push_str(&format!("\n(Nota: {}.)\n", notes.join("; ")));
+    }
+    std::fs::write(&txt, body).map_err(|e| e.to_string())?;
     Ok(txt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
@@ -134,9 +312,10 @@ mod tests {
         let p = Paths::for_test("generico");
         assert!(start(&p, &json!({})).unwrap_err().contains("confirmar=true"));
         assert!(stop(&p, &json!({})).unwrap_err().contains("Não há gravação"));
+        assert!(register_voice(&p, &json!({})).unwrap_err().contains("confirmar=true"));
         assert!(transcribe(&p, &json!({"caminho": "C:\\nao\\existe.wav"})).unwrap_err().contains("Não encontrei"));
-        let mp4 = p.own.join("v.mp4");
         std::fs::create_dir_all(&p.own).unwrap();
+        let mp4 = p.own.join("v.mp4");
         std::fs::write(&mp4, b"x").unwrap();
         assert!(transcribe(&p, &json!({"caminho": mp4.to_string_lossy()})).unwrap_err().contains("transcrever_arquivo"));
         for (f, ok) in [("a.wav", true), ("a.MP3", true), ("a.flac", true), ("a.mp4", false), ("a", false)] {
@@ -145,5 +324,16 @@ mod tests {
         std::fs::write(p.own.join("R.wav"), b"x").unwrap();
         assert_eq!(free_path(&p.own, "R", "wav"), p.own.join("R (2).wav"));
         assert_eq!(status()["ativo"], false);
+
+        // Os nomes da janela guardam-se ao lado da gravação e voltam iguais.
+        let mix = p.own.join("Reunião X.wav");
+        let s = vec![NameSample { at: 1.5, names: vec!["Ana".into()] }, NameSample { at: 2.3, names: vec![] }];
+        save_samples(&mix, &s);
+        assert_eq!(load_samples(&mix), s);
+        // .wav deste MCP: escreve e lê igual.
+        let w = p.own.join("w.wav");
+        write_wav(&w, &[1, -2, 300]).unwrap();
+        assert_eq!(read_wav(&w), Some(vec![1, -2, 300]));
+        assert_eq!(read_wav(&mp4), None, "não é .wav");
     }
 }

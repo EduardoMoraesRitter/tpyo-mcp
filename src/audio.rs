@@ -82,8 +82,8 @@ pub fn wav_header(samples: u32) -> [u8; 44] {
     h
 }
 
-/// Junta os `.raw` (i16, 16 kHz) num `.wav`: soma amostra a amostra, cortada a i16. Apaga os
-/// `.raw`. Devolve as amostras escritas.
+/// Junta os `.raw` (i16, 16 kHz) num `.wav`: soma amostra a amostra, cortada a i16. Devolve as
+/// amostras escritas. Não apaga os `.raw` (quem chama decide).
 pub fn mix_to_wav(raws: &[PathBuf], wav: &Path) -> std::io::Result<u32> {
     let mut readers: Vec<std::io::BufReader<std::fs::File>> = raws
         .iter()
@@ -114,10 +114,36 @@ pub fn mix_to_wav(raws: &[PathBuf], wav: &Path) -> std::io::Result<u32> {
     let mut f = std::fs::OpenOptions::new().write(true).open(wav)?;
     f.write_all(&wav_header(n))?;
     drop(readers);
-    for p in raws {
-        let _ = std::fs::remove_file(p);
-    }
     Ok(n)
+}
+
+/// Amostras por janela de volume: 100 ms.
+pub const ENERGY_WINDOW: usize = RATE as usize / 10;
+
+/// Copia um `.raw` para `.wav` e devolve o volume (RMS) de cada janela de 100 ms.
+pub fn raw_to_wav(raw: &Path, wav: &Path) -> std::io::Result<Vec<f32>> {
+    let bytes = std::fs::read(raw)?;
+    let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let mut out = BufWriter::new(std::fs::File::create(wav)?);
+    out.write_all(&wav_header(samples.len() as u32))?;
+    out.write_all(&bytes[..samples.len() * 2])?;
+    out.flush()?;
+    Ok(energy(&samples))
+}
+
+/// Volume (RMS, 0..1) de cada janela de 100 ms.
+pub fn energy(samples: &[i16]) -> Vec<f32> {
+    samples
+        .chunks(ENERGY_WINDOW)
+        .map(|c| ((c.iter().map(|&s| (s as f64 / 32_768.0).powi(2)).sum::<f64>() / c.len() as f64).sqrt()) as f32)
+        .collect()
+}
+
+/// Volume médio entre `from` e `to` (segundos).
+pub fn energy_between(e: &[f32], from: f64, to: f64) -> f32 {
+    let a = ((from * 10.0).floor().max(0.0) as usize).min(e.len());
+    let b = ((to * 10.0).ceil().max(0.0) as usize).clamp(a, e.len());
+    if a == b { 0.0 } else { e[a..b].iter().sum::<f32>() / (b - a) as f32 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +161,20 @@ impl Source {
     }
 }
 
+/// Um canal gravado: o `.wav` só dele e o volume a cada 100 ms.
+pub struct Channel {
+    pub source: Source,
+    pub wav: PathBuf,
+    pub energy: Vec<f32>,
+}
+
+/// O resultado de uma gravação.
+pub struct Finished {
+    pub mix: PathBuf,
+    pub channels: Vec<Channel>,
+    pub secs: f64,
+}
+
 /// Uma gravação a correr.
 pub struct Recording {
     pub wav: PathBuf,
@@ -146,16 +186,12 @@ pub struct Recording {
 
 impl Recording {
     /// Começa a gravar para `wav`. Espera até 3 s para cada fonte abrir; erro se o sistema falhar.
-    pub fn start(wav: PathBuf, with_mic: bool) -> Result<Recording, String> {
+    pub fn start(wav: PathBuf, wanted: &[Source]) -> Result<Recording, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let mut threads = Vec::new();
         let mut sources = Vec::new();
-        let mut wanted = vec![Source::System];
-        if with_mic {
-            wanted.push(Source::Mic);
-        }
-        for s in wanted {
+        for &s in wanted {
             let raw = wav.with_extension(format!("{}.raw", s.word()));
             let (tx, rx) = std::sync::mpsc::channel();
             let (st, raw2) = (stop.clone(), raw.clone());
@@ -168,10 +204,13 @@ impl Recording {
                     sources.push(s);
                     threads.push((raw, h));
                 }
-                Ok(Err(e)) if s == Source::Mic => eprintln!("tpyo-mcp: sem microfone: {e}"),
+                Ok(Err(e)) if s == Source::Mic && wanted.len() > 1 => eprintln!("tpyo-mcp: sem microfone: {e}"),
                 Ok(Err(e)) => {
                     stop.store(true, Ordering::SeqCst);
-                    return Err(format!("não consegui gravar o som do computador: {e}"));
+                    return Err(match s {
+                        Source::System => format!("não consegui gravar o som do computador: {e}"),
+                        Source::Mic => format!("não consegui gravar o microfone: {e}"),
+                    });
                 }
                 Err(_) => eprintln!("tpyo-mcp: a fonte {} não respondeu", s.word()),
             }
@@ -182,18 +221,27 @@ impl Recording {
         Ok(Recording { wav, started, sources, stop, threads })
     }
 
-    /// Para, junta as fontes no `.wav` e devolve os segundos gravados.
-    pub fn finish(self) -> Result<f64, String> {
+    /// Para, junta as fontes no `.wav` (a mistura) e guarda também cada canal em separado
+    /// (`<nome>.sistema.wav`, `<nome>.microfone.wav`), com o volume de cada um.
+    pub fn finish(self) -> Result<Finished, String> {
         self.stop.store(true, Ordering::SeqCst);
         let mut raws = Vec::new();
-        for (raw, h) in self.threads {
+        let mut channels = Vec::new();
+        for ((raw, h), &s) in self.threads.into_iter().zip(self.sources.iter()) {
             if let Ok(Err(e)) = h.join() {
                 eprintln!("tpyo-mcp: fonte parou com erro: {e}");
             }
+            let wav = self.wav.with_extension(format!("{}.wav", s.word()));
+            let e = raw_to_wav(&raw, &wav).map_err(|e| format!("não consegui gravar o canal {}: {e}", s.word()))?;
+            channels.push(Channel { source: s, wav, energy: e });
             raws.push(raw);
         }
-        let n = mix_to_wav(&raws, &self.wav).map_err(|e| format!("não consegui gravar o .wav: {e}"))?;
-        Ok(n as f64 / RATE as f64)
+        let n = mix_to_wav(&raws, &self.wav).map_err(|e| format!("não consegui gravar o .wav: {e}"));
+        for r in &raws {
+            let _ = std::fs::remove_file(r);
+        }
+        let n = n?;
+        Ok(Finished { mix: self.wav, channels, secs: n as f64 / RATE as f64 })
     }
 }
 
@@ -417,7 +465,15 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8, "tamanho dos dados no cabeçalho");
         let s: Vec<i16> = bytes[44..].chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect();
         assert_eq!(s, vec![3000, 32_767, -32_768, 7]);
-        assert!(!a.exists() && !b.exists());
+        assert!(a.exists() && b.exists(), "quem chama é que apaga os .raw");
+        // Canal em separado: .wav e volume por janela de 100 ms.
+        let loud: Vec<i16> = (0..ENERGY_WINDOW).map(|_| 16_384).chain((0..ENERGY_WINDOW).map(|_| 0)).collect();
+        let r = raw("c.raw", &loud);
+        let e = raw_to_wav(&r, &d.join("c.wav")).unwrap();
+        assert_eq!(e.len(), 2);
+        assert!((e[0] - 0.5).abs() < 1e-3 && e[1] == 0.0);
+        assert!((energy_between(&e, 0.0, 0.1) - 0.5).abs() < 1e-3 && energy_between(&e, 0.1, 0.2) == 0.0);
+        assert_eq!(energy_between(&e, 5.0, 6.0), 0.0, "fora do fim");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
