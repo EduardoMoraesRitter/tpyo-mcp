@@ -1,4 +1,10 @@
-//! As ferramentas do MCP. Nenhuma grava ou transcreve por si: falam com o Tpyo instalado.
+//! As ferramentas do MCP.
+//!
+//! **Genéricas (qualquer PC com Windows):** `gravar_audio`, `parar_audio`, `transcrever`,
+//! `estado`, `listar_reunioes`, `ler_transcricao`. Gravam e transcrevem sozinhas (ver `generic.rs`).
+//!
+//! **Só com o Tpyo instalado:** `gravar_tela`, `parar_tela`, `ultimo_video`, `iniciar_reuniao`,
+//! `parar_reuniao`, `transcricao_do_teams`, `transcrever_arquivo`.
 //!
 //! Como o Tpyo é controlado (o mesmo que a bandeja dele usa):
 //! - **começar**: lançar `tpyo.exe --record-screen` ou `tpyo.exe --record-audio`;
@@ -18,6 +24,9 @@ pub struct Paths {
     pub exe: PathBuf,
     pub state: PathBuf,
     pub meetings: PathBuf,
+    /// Pasta das gravações e transcrições do próprio MCP (`TPYO_MCP_DIR`, por omissão
+    /// `Documentos\tpyo-mcp`).
+    pub own: PathBuf,
 }
 
 impl Paths {
@@ -29,6 +38,7 @@ impl Paths {
             exe: env("TPYO_EXE").unwrap_or_else(|| PathBuf::from("tpyo.exe")),
             state: env("TPYO_STATE_DIR").unwrap_or_else(|| local.join("tpyo")),
             meetings: env("TPYO_MEETINGS_DIR").unwrap_or_else(|| home.join(r"Downloads\Transcrições\Reuniões")),
+            own: env("TPYO_MCP_DIR").unwrap_or_else(|| home.join(r"Documents\tpyo-mcp")),
         }
     }
 
@@ -37,7 +47,12 @@ impl Paths {
     pub fn for_test(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("tpyo-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let p = Paths { exe: root.join("nao-existe.exe"), state: root.join("estado"), meetings: root.join("reunioes") };
+        let p = Paths {
+            exe: root.join("nao-existe.exe"),
+            state: root.join("estado"),
+            meetings: root.join("reunioes"),
+            own: root.join("proprias"),
+        };
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.meetings).unwrap();
         p
@@ -54,10 +69,17 @@ pub fn list() -> Value {
           "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
         { "name": "parar_tela", "description": "Para a gravação da tela e devolve o caminho do vídeo (.mp4 com imagem e som).",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "gravar_audio", "description": "Começa a gravar só o áudio da reunião (o som do computador).",
-          "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
-        { "name": "parar_audio", "description": "Para a gravação só do áudio.",
-          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "gravar_audio", "description": "Começa a gravar o áudio da reunião (Teams, Zoom, Meet…): o som do computador (as vozes dos outros) e, se microfone=true, a voz de quem usa o PC. Funciona sem o Tpyo. Grave só com o consentimento de quem participa.",
+          "inputSchema": { "type": "object", "properties": {
+              "confirmar": confirm,
+              "microfone": { "type": "boolean", "default": true, "description": "Gravar também o microfone deste PC." } },
+            "required": ["confirmar"] } },
+        { "name": "parar_audio", "description": "Para a gravação do áudio e grava o .wav. Se transcrever=true (padrão), transcreve no próprio PC com o Whisper e devolve o nome da transcrição (para ler_transcricao). A primeira transcrição baixa o Whisper e o modelo (~500 MB).",
+          "inputSchema": { "type": "object", "properties": {
+              "transcrever": { "type": "boolean", "default": true } } } },
+        { "name": "transcrever", "description": "Transcreve no próprio PC, com o Whisper, um áudio (.wav, .mp3, .flac, .ogg). Sem caminho, usa a última gravação de gravar_audio. Funciona sem o Tpyo.",
+          "inputSchema": { "type": "object", "properties": {
+              "caminho": { "type": "string", "description": "Caminho completo do áudio (opcional)." } } } },
         { "name": "listar_reunioes", "description": "Lista as transcrições de reuniões mais recentes (nome, data, tamanho).",
           "inputSchema": { "type": "object", "properties": { "limite": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 } } } },
         { "name": "ler_transcricao", "description": "Devolve o texto de uma transcrição, pelo nome dado por listar_reunioes (com o resumo, se o Tpyo o escreveu no ficheiro).",
@@ -85,17 +107,19 @@ pub fn list() -> Value {
 pub fn call(name: &str, args: &Value, p: &Paths) -> Option<Result<String, String>> {
     let r = match name {
         "estado" => Ok(status(p)),
-        "gravar_tela" => start(p, args, Kind::Screen),
-        "parar_tela" => stop(p, Kind::Screen),
-        "gravar_audio" => start(p, args, Kind::Audio),
-        "parar_audio" => stop(p, Kind::Audio),
+        "gravar_audio" => crate::generic::start(p, args),
+        "parar_audio" => crate::generic::stop(p, args),
+        "transcrever" => crate::generic::transcribe(p, args),
         "listar_reunioes" => list_meetings(p, args),
         "ler_transcricao" => read_transcript(p, args),
-        "ultimo_video" => last_video(p).ok_or_else(|| "Ainda não há vídeo gravado.".to_string()),
-        "iniciar_reuniao" => start_meeting(p, args),
+        // Estas precisam do Tpyo instalado neste PC.
+        "gravar_tela" => need_tpyo(p).and_then(|()| start(p, args, Kind::Screen)),
+        "parar_tela" => need_tpyo(p).and_then(|()| stop(p, Kind::Screen)),
+        "ultimo_video" => last_video(p).ok_or_else(|| "Ainda não há vídeo gravado (precisa do Tpyo).".to_string()),
+        "iniciar_reuniao" => need_tpyo(p).and_then(|()| start_meeting(p, args)),
         "parar_reuniao" => stop_meeting(p),
-        "transcricao_do_teams" => teams_transcript(p, args),
-        "transcrever_arquivo" => transcribe_file(p, args),
+        "transcricao_do_teams" => need_tpyo(p).and_then(|()| teams_transcript(p, args)),
+        "transcrever_arquivo" => need_tpyo(p).and_then(|()| transcribe_file(p, args)),
         _ => return None,
     };
     eprintln!("tpyo-mcp: {name}: {}", if r.is_ok() { "ok" } else { "recusado" });
@@ -141,14 +165,32 @@ fn since(p: &Path) -> Option<u64> {
     Some(SystemTime::now().duration_since(m).map(|d| d.as_secs()).unwrap_or(0))
 }
 
+/// O Tpyo está instalado neste PC? (`TPYO_EXE` existe, ou há um `tpyo.exe` no `PATH`.)
+pub fn tpyo_installed(p: &Paths) -> bool {
+    if p.exe.is_absolute() || p.exe.components().count() > 1 {
+        return p.exe.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(&p.exe).is_file()))
+}
+
+fn need_tpyo(p: &Paths) -> Result<(), String> {
+    if tpyo_installed(p) {
+        Ok(())
+    } else {
+        Err("Esta ferramenta precisa do Tpyo instalado neste PC, e ele não está. Sem o Tpyo use gravar_audio, parar_audio e transcrever.".into())
+    }
+}
+
 fn status(p: &Paths) -> String {
     let item = |file: &str| match since(&p.state.join(file)) {
         Some(s) => json!({ "ativo": true, "ha_segundos": s }),
         None => json!({ "ativo": false }),
     };
     json!({
+        "gravacao_do_audio_mcp": crate::generic::status(),
+        "tpyo_instalado": tpyo_installed(p),
         "gravacao_da_tela": item(Kind::Screen.state()),
-        "gravacao_do_audio": item(Kind::Audio.state()),
+        "gravacao_do_audio_tpyo": item(Kind::Audio.state()),
         "reuniao_ao_vivo_a_transcrever": item("recording.state"),
         "janela_da_reuniao_aberta": item("meeting.window"),
     })
@@ -215,9 +257,11 @@ fn last_video(p: &Paths) -> Option<String> {
 
 fn list_meetings(p: &Paths, args: &Value) -> Result<String, String> {
     let limit = args.get("limite").and_then(Value::as_u64).unwrap_or(10).clamp(1, 100) as usize;
-    let rd = std::fs::read_dir(&p.meetings).map_err(|_| format!("Não encontrei a pasta das reuniões: {}", p.meetings.display()))?;
-    let mut items: Vec<(SystemTime, String, u64)> = rd
-        .flatten()
+    // As do MCP (Documentos\tpyo-mcp) e as do Tpyo, se houver.
+    let entries: Vec<std::fs::DirEntry> =
+        [&p.own, &p.meetings].iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|rd| rd.flatten()).collect();
+    let mut items: Vec<(SystemTime, String, u64)> = entries
+        .into_iter()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")))
         .filter_map(|e| {
             let m = e.metadata().ok()?;
@@ -394,7 +438,7 @@ fn read_transcript(p: &Paths, args: &Value) -> Result<String, String> {
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
         return Err("Indique só o nome do ficheiro, como aparece em listar_reunioes.".into());
     }
-    let path = p.meetings.join(name);
+    let path = [&p.own, &p.meetings].iter().map(|d| d.join(name)).find(|f| f.is_file()).unwrap_or_else(|| p.own.join(name));
     let text = std::fs::read_to_string(&path).map_err(|_| format!("Não encontrei a transcrição \"{name}\"."))?;
     if text.len() <= MAX_TEXT {
         return Ok(text);
@@ -412,7 +456,14 @@ mod tests {
 
     #[test]
     fn the_tools_follow_the_tpyo_files() {
-        let p = Paths::for_test("ferramentas");
+        let mut p = Paths::for_test("ferramentas");
+        // Sem o Tpyo instalado, as ferramentas dele dizem o que usar em vez delas.
+        assert!(call("gravar_tela", &json!({"confirmar": true}), &p).unwrap().unwrap_err().contains("precisa do Tpyo"));
+        assert!(call("transcricao_do_teams", &json!({"link": "https://a.sharepoint.com/x"}), &p).unwrap().unwrap_err().contains("gravar_audio"));
+        // Um "Tpyo" falso: existe, mas não abre (não é um programa).
+        p.exe = p.state.join("tpyo.exe");
+        std::fs::write(&p.exe, b"nao e um programa").unwrap();
+        assert!(tpyo_installed(&p));
         // Estado: nada a gravar.
         let s: Value = serde_json::from_str(&status(&p)).unwrap();
         assert_eq!(s["gravacao_da_tela"]["ativo"], false);
@@ -470,7 +521,9 @@ mod tests {
 
     #[test]
     fn the_live_meeting_and_the_transcriptions_follow_the_tpyo() {
-        let p = Paths::for_test("reuniao");
+        let mut p = Paths::for_test("reuniao");
+        p.exe = p.state.join("tpyo.exe");
+        std::fs::write(&p.exe, b"nao e um programa").unwrap();
         // Gravar exige confirmar; parar sem reunião diz porquê.
         assert!(call("iniciar_reuniao", &json!({}), &p).unwrap().unwrap_err().contains("confirmar=true"));
         assert!(call("parar_reuniao", &json!({}), &p).unwrap().unwrap_err().contains("Não há reunião"));

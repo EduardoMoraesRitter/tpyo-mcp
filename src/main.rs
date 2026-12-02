@@ -1,11 +1,14 @@
 //! `tpyo-mcp`: servidor MCP (Model Context Protocol) por stdio.
 //!
 //! Lê um pedido JSON-RPC por linha no stdin e escreve uma resposta por linha no stdout.
-//! Não grava nada sozinho: fala com o Tpyo instalado (ver `tools.rs`).
+//! Grava o áudio e transcreve sozinho (`generic.rs`, `audio.rs`, `whisper.rs`); as ferramentas de\n//! tela e de reunião ao vivo falam com o Tpyo, se estiver instalado (`tools.rs`).
 //! O stdout é só do protocolo; mensagens para pessoas vão para o stderr.
 
+mod audio;
+mod generic;
 mod protocol;
 mod tools;
+mod whisper;
 
 use std::io::{BufRead, Write};
 

@@ -75,6 +75,7 @@ mod tests {
                 "parar_tela",
                 "gravar_audio",
                 "parar_audio",
+                "transcrever",
                 "listar_reunioes",
                 "ler_transcricao",
                 "ultimo_video",
