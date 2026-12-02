@@ -80,6 +80,7 @@ mod tests {
                 "parar_tela",
                 "gravar_audio",
                 "parar_audio",
+                "abrir_painel_ao_vivo",
                 "ler_ao_vivo",
                 "registar_minha_voz",
                 "transcrever",

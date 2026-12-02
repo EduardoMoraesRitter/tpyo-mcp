@@ -111,6 +111,13 @@ Variáveis de ambiente (todas opcionais):
 | `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
 | `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
 
+## Painel ao vivo no navegador (versão 0.6.0)
+
+Ao começar a gravação, o programa abre no navegador uma página com a transcrição ao vivo, que se atualiza sozinha a cada 2 s. Não precisa de abrir nada: basta a gravação começar. Para não abrir, diga \painel: false\ em `gravar_audio`. Para reabrir depois, a ferramenta \brir_painel_ao_vivo\.
+
+- O painel só escuta no próprio PC (127.0.0.1). Não aceita caminhos nos pedidos e não altera nada: só mostra o texto.
+- A página fica disponível mesmo depois de parar: mostra a última gravação.
+
 ## Paragem automática, avisos e volume (versão 0.5.0)
 
 - **Para sozinha** quando a reunião fecha: a janela do Teams, Zoom ou Meet deixa de aparecer durante 60 s (depois de ter aparecido). Sem reunião, só para ao fim de 4 horas ou quando pedir.

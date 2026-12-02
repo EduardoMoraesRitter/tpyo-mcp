@@ -180,6 +180,17 @@ fn live_transcriber() -> crate::live::Transcriber {
     Box::new(|wav: &Path| crate::whisper::transcribe(wav, &wav.with_extension("")))
 }
 
+/// Abre o painel ao vivo da gravação atual (ou da última) no navegador.
+pub fn open_panel() -> Result<String, String> {
+    let (file, _) = LIVE_FILE
+        .lock()
+        .ok()
+        .and_then(|l| l.clone())
+        .ok_or("Ainda não houve nenhuma gravação nesta sessão.")?;
+    let url = crate::painel::open(file)?;
+    Ok(format!("Painel aberto no navegador: {url} (atualiza a cada 2 s, só neste PC)."))
+}
+
 /// Vigia da gravação: para sozinha quando a reunião fecha (a janela deixa de aparecer durante 60 s,
 /// depois de ter aparecido), e sempre ao fim de 4 horas. Sem ver reunião nenhuma, só para no limite.
 /// Foi o caso de uma chamada que acabou e a gravação continuou a correr 20 minutos em silêncio.
@@ -289,6 +300,14 @@ pub fn start(p: &Paths, args: &Value) -> Result<String, String> {
     // Quem usa o PC vê que está a gravar; quem participa tem de ser avisado pela pessoa.
     balloon("Gravação do áudio em curso. Avise quem participa da reunião.");
     spawn_auto_stop(p);
+    // O painel no navegador mostra o texto ao vivo (por omissão abre logo; `painel: false` não abre).
+    if args.get("painel").and_then(Value::as_bool).unwrap_or(true) {
+        if let Err(e) = crate::painel::open(live_file.clone()) {
+            eprintln!("tpyo-mcp: {e}");
+        }
+    } else {
+        crate::painel::set_file(live_file.clone());
+    }
     Ok(msg)
 }
 

@@ -14,6 +14,7 @@ mod label;
 mod live;
 mod names;
 mod names_bridge;
+mod painel;
 mod protocol;
 mod tools;
 mod whisper;
