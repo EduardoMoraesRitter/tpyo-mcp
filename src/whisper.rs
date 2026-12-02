@@ -113,6 +113,9 @@ fn ensure_model(d: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// O `whisper-cli.exe` e o modelo, baixando o que faltar. Devolve (cli, modelo).
 pub fn ensure() -> Result<(PathBuf, PathBuf), String> {
+    // A fase ao vivo e a transcrição final podem pedir ao mesmo tempo: uma instala, a outra espera.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| format!("não consegui criar {}: {e}", d.display()))?;
     Ok((ensure_bin(&d)?, ensure_model(&d, &model_name())?))

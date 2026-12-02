@@ -75,6 +75,18 @@ Análise de cada ponto contra o código, antes de executar:
 - [ ] Teste com som (`-ComSom`: toca a reunião sintética nas colunas e grava-a) — precisa de autorização para tocar som.
 - [ ] Levar o limiar 0,6 e a transcrição por turnos ao Tpyo (o Tpyo usa 0,9) — decisão do Eduardo.
 
+## Fase 4: transcrição ao vivo sem o Tpyo (pedido de 02/12/2026)
+
+Pedido: "preciso que ele mostre a transcrição durante o processo e também grave o áudio, assim posso validar depois".
+
+- [x] `live.rs`: thread que, a cada ~15 s de áudio novo de cada canal, corta num ponto de silêncio, salta bocados sem voz, transcreve com o Whisper e acrescenta `[mm:ss] Nome: texto` a `<gravação>.ao-vivo.txt`.
+- [x] Nome ao vivo: o do Teams naquele momento (online) ou "Sala"/"Online"; os nomes finais continuam a vir da transcrição completa.
+- [x] Os downloads do Whisper começam ao começar a gravar (com trinco: a fase ao vivo e a final não baixam o mesmo ficheiro ao mesmo tempo).
+- [x] Ferramenta `ler_ao_vivo` (a partir da linha N) e `estado.ao_vivo`.
+- [x] O áudio fica guardado (mistura e cada canal) para validar.
+- [x] Testes do corte em silêncio, do salto de silêncio e da thread com um transcritor falso (24 automáticos); teste integral sem som 15/15.
+- [ ] Teste integral com som (`-ComSom`): texto ao vivo antes de parar, com o Whisper real. Só depois: release 0.4.0.
+
 ## Regras
 
 - Gravar exige `confirmar: true`. Grave reuniões só com o consentimento de quem participa.

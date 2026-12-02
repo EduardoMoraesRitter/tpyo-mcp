@@ -127,7 +127,21 @@ try {
     # 6-8: gravar o som do PC (sem microfone), parar já, transcrição em segundo plano
     $r = Tool 'gravar_audio' @{ confirmar = $true; microfone = $false }
     Check '6. gravar_audio (som do PC)' (-not $r.Error) $r.Text
-    if ($ComSom) { (New-Object System.Media.SoundPlayer "$tmp\sintetica.wav").PlaySync() } else { Start-Sleep -Seconds 6 }
+    if ($ComSom) {
+        # Toca a reunião sintética (~26 s) e confere que o texto aparece ANTES de parar.
+        $player = New-Object System.Media.SoundPlayer "$tmp\sintetica.wav"; $player.Play()
+        $playEnd = (Get-Date).AddSeconds(($all.Count / 32000.0) + 1); $liveLines = 0
+        while ((Get-Date) -lt $playEnd.AddSeconds(25) -and $liveLines -eq 0) {
+            Start-Sleep -Seconds 2
+            $lv = (Tool 'ler_ao_vivo' @{}).Text
+            if ($lv -match '^Linhas') { $liveLines = @($lv -split "`n" | Where-Object { $_ -match '^\[' }).Count }
+        }
+        Check '6b. texto ao vivo durante a gravação' ($liveLines -gt 0) "$liveLines linha(s) antes de parar"
+        while ((Get-Date) -lt $playEnd) { Start-Sleep -Milliseconds 200 }
+    } else {
+        Start-Sleep -Seconds 6
+        Check '6b. ler_ao_vivo responde a gravar' ((Tool 'ler_ao_vivo' @{}).Text -match 'a gravar') 'sem som: sem linhas'
+    }
     $st = (Tool 'estado').Text | ConvertFrom-Json
     Check '7. estado a gravar' ([bool]$st.gravacao_do_audio_mcp.ativo) ("há " + $st.gravacao_do_audio_mcp.ha_segundos + " s")
     $t0 = Get-Date; $r = Tool 'parar_audio' @{}; $secs = [int]((Get-Date) - $t0).TotalSeconds

@@ -221,6 +221,11 @@ impl Recording {
         Ok(Recording { wav, started, sources, stop, threads })
     }
 
+    /// Os `.raw` de cada canal, que crescem durante a gravação (para a transcrição ao vivo).
+    pub fn raws(&self) -> Vec<(Source, PathBuf)> {
+        self.sources.iter().copied().zip(self.threads.iter().map(|(raw, _)| raw.clone())).collect()
+    }
+
     /// Para, junta as fontes no `.wav` (a mistura) e guarda também cada canal em separado
     /// (`<nome>.sistema.wav`, `<nome>.microfone.wav`), com o volume de cada um.
     pub fn finish(self) -> Result<Finished, String> {

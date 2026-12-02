@@ -78,6 +78,8 @@ pub fn list() -> Value {
         { "name": "parar_audio", "description": "Para a gravação do áudio e grava o .wav. Se transcrever=true (padrão), transcreve no próprio PC com o Whisper e escreve quem disse cada frase: quem está na sala (microfone, separado pelo timbre; o dono pelo nome, se registou a voz) e quem está online (som do PC, com os nomes do Teams/Zoom/Meet). Devolve o nome da transcrição (para ler_transcricao). A primeira vez baixa o Whisper e a separação de vozes (~550 MB).",
           "inputSchema": { "type": "object", "properties": {
               "transcrever": { "type": "boolean", "default": true } } } },
+        { "name": "ler_ao_vivo", "description": "Lê a transcrição feita DURANTE a gravação (a cada ~15 s de fala, nomes provisórios: online o nome do Teams naquele momento, na sala \"Sala\"). Use desde_linha com o total da leitura anterior para receber só as linhas novas. Os nomes certos vêm na transcrição completa, depois de parar_audio.",
+          "inputSchema": { "type": "object", "properties": { "desde_linha": { "type": "integer", "minimum": 0, "default": 0 } } } },
         { "name": "registar_minha_voz", "description": "Grava 15 s só do microfone com a voz de quem usa o PC (a pessoa deve falar normalmente), para a reconhecer nas próximas gravações. Substitui a amostra anterior.",
           "inputSchema": { "type": "object", "properties": { "confirmar": confirm }, "required": ["confirmar"] } },
         { "name": "transcrever", "description": "Transcreve no próprio PC, com o Whisper, um áudio (.wav, .mp3, .flac, .ogg). Sem caminho, usa a última gravação de gravar_audio. Funciona sem o Tpyo.",
@@ -114,6 +116,7 @@ pub fn call(name: &str, args: &Value, p: &Paths) -> Option<Result<String, String
         "parar_audio" => crate::generic::stop(p, args),
         "transcrever" => crate::generic::transcribe(p, args),
         "registar_minha_voz" => crate::generic::register_voice(p, args),
+        "ler_ao_vivo" => crate::generic::read_live(args),
         "listar_reunioes" => list_meetings(p, args),
         "ler_transcricao" => read_transcript(p, args),
         // Estas precisam do Tpyo instalado neste PC.
@@ -193,6 +196,7 @@ fn status(p: &Paths) -> String {
     let tpyo = tpyo_installed(p);
     json!({
         "gravacao_do_audio_mcp": crate::generic::status(),
+        "ao_vivo": crate::generic::live_status(),
         "transcricao": crate::generic::job_status(),
         "tpyo_instalado": tpyo,
         "gravacao_da_tela": item(Kind::Screen.state()),

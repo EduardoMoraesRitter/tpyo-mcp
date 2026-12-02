@@ -11,6 +11,7 @@ mod diarize;
 mod fetch;
 mod generic;
 mod label;
+mod live;
 mod names;
 mod names_bridge;
 mod protocol;

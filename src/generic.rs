@@ -5,7 +5,8 @@
 //! Ficheiros em `Documentos\tpyo-mcp` (ou `TPYO_MCP_DIR`):
 //! - `Reunião <data hora>.wav` (a mistura), `.microfone.wav` e `.sistema.wav` (cada canal);
 //! - `Reunião <data hora>.nomes.json` (quem a janela da reunião mostrou a falar);
-//! - `Reunião <data hora>.txt` (a transcrição com os nomes);
+//! - `Reunião <data hora>.ao-vivo.txt` (a transcrição feita durante a gravação, nomes provisórios);
+//! - `Reunião <data hora>.txt` (a transcrição completa com os nomes, depois de parar);
 //! - `minha-voz.wav` (a amostra da voz do dono, para o reconhecer na sala).
 
 use crate::audio::{Channel, Finished, RATE, Recording, Source, energy_between, wav_header};
@@ -27,9 +28,12 @@ struct Live {
     rec: Recording,
     names_stop: Arc<AtomicBool>,
     names: Option<JoinHandle<Vec<NameSample>>>,
+    live: crate::live::LiveTranscript,
 }
 
 static CURRENT: Mutex<Option<Live>> = Mutex::new(None);
+/// O ficheiro ao vivo da gravação atual ou da última, e as linhas escritas.
+static LIVE_FILE: Mutex<Option<(PathBuf, Arc<std::sync::atomic::AtomicUsize>)>> = Mutex::new(None);
 
 /// A transcrição em segundo plano (uma de cada vez). Antes, `parar_audio` só respondia no fim
 /// da transcrição (10 a 20 min numa reunião de 1 h) e o servidor ficava parado (revisão 02/12/2026).
@@ -72,6 +76,38 @@ pub fn run_in_background(name: &str, work: impl FnOnce() -> Result<String, Strin
         })
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// A transcrição ao vivo, para a ferramenta `estado`.
+pub fn live_status() -> Value {
+    match LIVE_FILE.lock().ok().and_then(|l| l.clone()) {
+        Some((f, n)) => json!({
+            "ficheiro": f.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "linhas": n.load(Ordering::SeqCst),
+            "a_decorrer": CURRENT.lock().map(|c| c.is_some()).unwrap_or(false),
+        }),
+        None => json!({ "linhas": 0 }),
+    }
+}
+
+/// `ler_ao_vivo`: as linhas da transcrição ao vivo a partir de `desde_linha` (0 = todas).
+pub fn read_live(args: &Value) -> Result<String, String> {
+    let (file, _) = LIVE_FILE.lock().ok().and_then(|l| l.clone()).ok_or("Ainda não houve nenhuma gravação nesta sessão.")?;
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let from = args.get("desde_linha").and_then(Value::as_u64).unwrap_or(0) as usize;
+    Ok(live_page(&text, from, CURRENT.lock().map(|c| c.is_some()).unwrap_or(false)))
+}
+
+/// O texto devolvido por `ler_ao_vivo`: um cabeçalho e as linhas novas.
+pub fn live_page(text: &str, from: usize, recording: bool) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let total = lines.len();
+    let new: Vec<&str> = lines.into_iter().skip(from).collect();
+    let state = if recording { "a gravar; o texto aparece a cada ~15 s de fala" } else { "gravação parada" };
+    if new.is_empty() {
+        return format!("Sem linhas novas ({total} no total; {state}).");
+    }
+    format!("Linhas {} a {} de {total} ({state}):\n{}", from + 1, total, new.join("\n"))
 }
 
 /// O estado da transcrição, para a ferramenta `estado`.
@@ -130,8 +166,17 @@ fn owner_sample(p: &Paths) -> PathBuf {
 }
 
 /// A linha do tempo de quem a janela da reunião mostra a falar (Teams, Zoom, Meet).
-fn start_names_watch(started: std::time::Instant, stop: Arc<AtomicBool>) -> Option<JoinHandle<Vec<NameSample>>> {
-    crate::names_bridge::watch(started, stop)
+fn start_names_watch(
+    started: std::time::Instant,
+    stop: Arc<AtomicBool>,
+    shared: crate::names_bridge::Shared,
+) -> Option<JoinHandle<Vec<NameSample>>> {
+    crate::names_bridge::watch(started, stop, shared)
+}
+
+/// O transcritor da fase ao vivo: o Whisper num bocado curto.
+fn live_transcriber() -> crate::live::Transcriber {
+    Box::new(|wav: &Path| crate::whisper::transcribe(wav, &wav.with_extension("")))
 }
 
 pub fn status() -> Value {
@@ -160,14 +205,28 @@ pub fn start(p: &Paths, args: &Value) -> Result<String, String> {
     let rec = Recording::start(wav, &sources)?;
     let fontes: Vec<&str> = rec.sources.iter().map(|s| s.word()).collect();
     let names_stop = Arc::new(AtomicBool::new(false));
-    let names = start_names_watch(rec.started, names_stop.clone());
+    let shared: crate::names_bridge::Shared = Arc::new(Mutex::new(Vec::new()));
+    let names = start_names_watch(rec.started, names_stop.clone(), shared.clone());
+    // Ao vivo: os downloads do Whisper começam já (não esperam pelo parar_audio).
+    let live_file = rec.wav.with_extension("ao-vivo.txt");
+    let live = crate::live::LiveTranscript::start(
+        rec.raws(),
+        live_file.clone(),
+        shared,
+        Box::new(|| crate::whisper::ensure().map(|_| ())),
+        live_transcriber(),
+    );
+    if let Ok(mut l) = LIVE_FILE.lock() {
+        *l = Some((live_file.clone(), live.lines.clone()));
+    }
     let msg = format!(
-        "A gravar o áudio ({}){}. Para parar e transcrever: parar_audio.{}",
+        "A gravar o áudio ({}){}. A transcrição ao vivo vai para {} (ler com ler_ao_vivo, a cada ~15 s de fala). Para parar e fazer a transcrição completa: parar_audio.{}",
         fontes.join(" + "),
         if names.is_some() { ", e a seguir quem a janela da reunião mostra a falar" } else { "" },
+        live_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         if with_mic && fontes.len() == 1 { " O microfone não abriu: só o som do computador." } else { "" }
     );
-    *cur = Some(Live { rec, names_stop, names });
+    *cur = Some(Live { rec, names_stop, names, live });
     Ok(msg)
 }
 
@@ -177,6 +236,8 @@ pub fn stop(p: &Paths, args: &Value) -> Result<String, String> {
         return Err("Não há gravação de áudio a correr.".into());
     };
     live.names_stop.store(true, Ordering::SeqCst);
+    // A fase ao vivo transcreve o último bocado antes de a gravação fechar os ficheiros.
+    live.live.stop(Duration::from_secs(30));
     let samples = live.names.and_then(|h| h.join().ok()).unwrap_or_default();
     let done = live.rec.finish()?;
     save_samples(&done.mix, &samples);
@@ -461,6 +522,12 @@ mod tests {
         std::fs::write(p.own.join("R.wav"), b"x").unwrap();
         assert_eq!(free_path(&p.own, "R", "wav"), p.own.join("R (2).wav"));
         assert_eq!(status()["ativo"], false);
+
+        // ler_ao_vivo: cabeçalho, só as linhas novas, e aviso quando não há nada novo.
+        let t = "[00:01] Ana: a\n[00:20] Online: b\n\n[00:40] Sala: c\n";
+        assert_eq!(live_page(t, 1, true), "Linhas 2 a 3 de 3 (a gravar; o texto aparece a cada ~15 s de fala):\n[00:20] Online: b\n[00:40] Sala: c");
+        assert_eq!(live_page(t, 3, false), "Sem linhas novas (3 no total; gravação parada).");
+        assert_eq!(live_page("", 0, true), "Sem linhas novas (0 no total; a gravar; o texto aparece a cada ~15 s de fala).");
 
         // Os nomes da janela guardam-se ao lado da gravação e voltam iguais.
         let mix = p.own.join("Reunião X.wav");

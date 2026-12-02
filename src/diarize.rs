@@ -71,6 +71,8 @@ fn assets_in(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
 
 /// Os três ficheiros, de pacotes verificados, baixando-os na primeira vez.
 pub fn ensure() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let root = local(r"tpyo-mcp\diarization");
     if fetch::is_verified(&root, &ALL) {
         if let Some(a) = assets_in(&root) {

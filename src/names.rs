@@ -898,8 +898,12 @@ pub struct Sample {
 }
 
 /// Thread que lê quem fala a cada ~800 ms até `stop`, e devolve as amostras (`at_ms` desde `started`).
-#[allow(dead_code)]
-pub fn watch(started: Instant, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<Sample>> {
+/// `on_sample` recebe cada amostra assim que é lida (para a transcrição ao vivo).
+pub fn watch(
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    on_sample: Box<dyn Fn(&Sample) + Send>,
+) -> std::thread::JoinHandle<Vec<Sample>> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let reader = match Reader::new() {
@@ -914,11 +918,13 @@ pub fn watch(started: Instant, stop: Arc<AtomicBool>) -> std::thread::JoinHandle
             let began = Instant::now();
             let names = speaking_names(&reader);
             let took = began.elapsed();
-            out.push(Sample {
+            let s = Sample {
                 // A leitura pode demorar: o instante é o meio dela.
                 at_ms: ((t0 + started.elapsed()) / 2).as_millis() as u64,
                 names,
-            });
+            };
+            on_sample(&s);
+            out.push(s);
             // Leituras lentas pesam na app da reunião: espaça mais (até 8 s).
             let pause = if took > Duration::from_secs(1) {
                 (took * 3).min(Duration::from_secs(8))
@@ -961,7 +967,7 @@ mod tests {
     #[test]
     fn watch_returns_at_once_when_already_stopped() {
         let stop = Arc::new(AtomicBool::new(true));
-        let v = watch(Instant::now(), stop).join().unwrap();
+        let v = watch(Instant::now(), stop, Box::new(|_| {})).join().unwrap();
         assert!(v.is_empty());
     }
 
