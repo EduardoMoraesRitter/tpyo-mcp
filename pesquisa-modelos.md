@@ -46,6 +46,31 @@ Não achei prova de que o community-1 já corra no sherpa-onnx. A maior parte do
 
 **Opinião minha:** o Parakeet v3 é o candidato mais interessante. Se os números se confirmarem em português, ele é mais rápido e mais preciso que o Whisper "small", e corre na mesma biblioteca que já usamos para as vozes. Precisa de teste nosso antes de trocar.
 
+## Diarização: modelos pequenos e modelos que fazem tudo junto
+
+Consulta: 03/12/2026, pesquisa na web. Não corri nenhum destes modelos.
+
+### Só diarização (quem falou quando)
+
+| Modelo | Tamanho | Ao vivo? | Roda no sherpa-onnx? | Conferência |
+|---|---|---|---|---|
+| pyannote segmentation 3.0 (o nosso) | ~6 MB | Sim, em bocados | Sim | confere |
+| Reverb diarization v1 (Rev) | pequeno | Em bocados | Sim (`sherpa-onnx-reverb-diarization-v1`) | em parte; um espelho diz que é só para uso não comercial, não conferi na licença original |
+| pyannote community-1 | pequeno | Não (lote) | Não achei prova | em parte |
+| NVIDIA Sortformer 4spk v1 | 123 M parâmetros | Não (lote) | Não achei prova | em parte (ficha do modelo); máximo 4 falantes |
+| NVIDIA Streaming Sortformer 4spk v2 / v2.1 | não achei o número | Sim | Não achei prova; há porte em Rust (`parakeet-rs`) | em parte; máximo 4 falantes |
+
+### Tudo junto (texto + quem falou)
+
+| Modelo | Tamanho | Ao vivo? | Português? | Conferência |
+|---|---|---|---|---|
+| NVIDIA Multitalker Parakeet Streaming 0.6B v1 | 0,6 B parâmetros | Sim | Não conferi; é baseado no Nemotron Speech Streaming, que pode ser só inglês | em parte; há ONNX int8 não oficial e porte em Rust (`parakeet-rs`, com Sortformer) |
+| Microsoft VibeVoice-ASR | 7 B a 9 B (fontes divergem) | Não; até 60 min numa passada | GitHub diz mais de 50 línguas; ficha diz inglês e chinês | em parte; grande demais para o CPU deste PC |
+
+Nenhum modelo "tudo junto" guarda nomes entre reuniões. Dão "falante 1, 2…". A galeria (`vozes.json`) continua a ser precisa para os nomes.
+
+**Opinião minha:** o candidato mais próximo do que temos é o Streaming Sortformer + Multitalker Parakeet, via `parakeet-rs` (Rust). Antes de trocar, falta saber se fala português e quanto custa no CPU.
+
 ## Fontes
 
 - Modelos de impressão de voz para o sherpa-onnx: https://huggingface.co/csukuangfj/speaker-embedding-models/tree/main
@@ -61,3 +86,10 @@ Não achei prova de que o community-1 já corra no sherpa-onnx. A maior parte do
 - Parakeet em ONNX: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx
 - Open ASR Leaderboard: https://huggingface.co/blog/open-asr-leaderboard
 - Blogue Parakeet vs Whisper: https://openwhispr.com/pt/blog/parakeet-vs-whisper-vs-nemotron
+- Sortformer 4spk v1: https://huggingface.co/nvidia/diar_sortformer_4spk-v1
+- Streaming Sortformer v2.1: https://huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2.1
+- Multitalker Parakeet Streaming: https://huggingface.co/nvidia/multitalker-parakeet-streaming-0.6b-v1
+- ONNX int8 não oficial: https://huggingface.co/Recogment/parakeet-multitalker-int8-onnx
+- parakeet-rs (Rust): https://docs.rs/crate/parakeet-rs
+- Modelos de diarização do sherpa-onnx: https://csukuangfj.github.io/sherpa/onnx/speaker-diarization/models.html
+- VibeVoice-ASR: https://huggingface.co/microsoft/VibeVoice-ASR e https://arxiv.org/abs/2601.18184
