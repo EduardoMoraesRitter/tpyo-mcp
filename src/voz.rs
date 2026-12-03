@@ -10,10 +10,14 @@ use crate::audio::Source;
 use crate::live::Turn;
 use std::path::{Path, PathBuf};
 
-/// Semelhança (cosseno) acima da qual duas impressões são a mesma pessoa. Medido em 03/12/2026
-/// com vozes sintéticas (ver PLANO.md, Fase 6): a mesma voz dá 0,86 a 0,96; vozes diferentes dão
-/// 0,46 a 0,63. `TPYO_MCP_LIMIAR_IMPRESSAO` muda-o (0,1 a 0,95).
-pub const SAME_VOICE: f32 = 0.7;
+/// Semelhança (cosseno) acima da qual duas impressões são a mesma pessoa. `TPYO_MCP_LIMIAR_IMPRESSAO`
+/// muda-o (0,1 a 0,95). Histórico:
+/// - 0,7 (03/12/2026, vozes sintéticas): a mesma voz dava 0,81 a 0,97; vozes diferentes, até 0,51
+///   contra a média de uma voz (0,63 entre trechos soltos).
+/// - 0,55 (03/12/2026, depois do primeiro teste numa reunião real, noutro PC): com 0,7 a mesma
+///   pessoa virava várias; com 0,5 ficou melhor. Vozes reais variam mais do que as sintéticas.
+///   0,55 fica acima do máximo medido entre vozes diferentes (0,51).
+pub const SAME_VOICE: f32 = 0.55;
 
 pub fn same_voice_threshold() -> f32 {
     std::env::var("TPYO_MCP_LIMIAR_IMPRESSAO")
@@ -536,8 +540,8 @@ mod tests {
         assert_eq!((g.assign(&a(0.9), 0.99, false), g.len()), (0, 2));
         let mut empty = Gallery::default();
         assert_eq!(empty.assign(&a(0.0), 0.5, false), 0, "galeria vazia: a primeira voz entra sempre");
-        // Limiar medido: a mesma voz (0,81+) junta-se; vozes diferentes (até 0,63) não.
-        assert!(SAME_VOICE > 0.63 && SAME_VOICE < 0.81);
+        // Limiar medido: a mesma voz (0,81+) junta-se; vozes diferentes (até 0,51 contra a média) não.
+        assert!(SAME_VOICE > 0.51 && SAME_VOICE < 0.81);
         // Vozes com nome: a conhecida sai pelo nome; "Pessoa N" conta só as sem nome.
         let c = |k: f32| -> Vec<f32> { let mut v = vec![0.0; 16]; v[9] = 1.0; v[10] = k; v };
         let mut room = Gallery::default();

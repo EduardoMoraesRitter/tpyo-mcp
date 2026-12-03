@@ -89,7 +89,13 @@ pub fn open(f: PathBuf) -> Result<String, String> {
 /// O texto atual do ficheiro ao vivo (vazio se ainda não há).
 fn texto() -> String {
     let file = FILE.lock().ok().and_then(|g| g.clone());
-    file.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default()
+    let Some(file) = file else { return String::new() };
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    // O resumo da reunião (`guardar_resumo`), se já existir: "X.ao-vivo.txt" -> "X.resumo.md".
+    if let Ok(summary) = std::fs::read_to_string(file.with_extension("").with_extension("resumo.md")) {
+        text.push_str(&format!("\n──────── Resumo ────────\n{summary}"));
+    }
+    text
 }
 
 fn handle(mut stream: TcpStream) {
@@ -151,13 +157,17 @@ mod tests {
     #[test]
     fn the_panel_serves_only_the_page_and_the_live_text() {
         let port = start_server().unwrap();
-        let f = std::env::temp_dir().join(format!("tpyo-painel-{}.txt", std::process::id()));
+        let f = std::env::temp_dir().join(format!("tpyo-painel-{}.ao-vivo.txt", std::process::id()));
         std::fs::write(&f, "[00:01] Ana: olá\n").unwrap();
         set_file(f.clone());
         let page = get(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("fetch('/texto'"), "a página");
         let txt = get(port, "GET /texto?x=1 HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(txt.starts_with("HTTP/1.1 200") && txt.contains("[00:01] Ana: olá"), "o texto ao vivo");
+        std::fs::write(f.with_extension("").with_extension("resumo.md"), "# Decisões\n").unwrap();
+        let txt = get(port, "GET /texto HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(txt.contains("[00:01] Ana: olá") && txt.contains("Resumo") && txt.contains("# Decisões"), "o resumo aparece por baixo: {txt}");
+        let _ = std::fs::remove_file(f.with_extension("").with_extension("resumo.md"));
         assert!(get(port, "GET /../segredo HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"), "sem caminhos");
         assert!(get(port, "GET /caminho?f=C:\\x HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"), "sem parâmetros de ficheiro");
         assert!(get(port, "POST /texto HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"), "só leitura");

@@ -95,6 +95,11 @@ pub fn list() -> Value {
             "required": ["de", "para"] } },
         { "name": "esquecer_voz", "description": "Apaga a voz guardada de uma pessoa (nomear_voz). Sem nome, lista as vozes guardadas.",
           "inputSchema": { "type": "object", "properties": { "nome": { "type": "string" } } } },
+        { "name": "guardar_resumo", "description": "Guarda o resumo da reunião, escrito por si (o agente), ao lado da transcrição. Use no fim de cada reunião: depois de a transcrição estar feita (estado), leia-a com ler_transcricao, escreva o resumo em Markdown (assunto, decisões, tarefas com responsável e prazo, pontos em aberto), só com o que lá está, e guarde-o aqui.",
+          "inputSchema": { "type": "object", "properties": {
+              "resumo": { "type": "string", "description": "O resumo, em Markdown." },
+              "reuniao": { "type": "string", "description": "Nome do ficheiro da reunião (opcional; por omissão, a última), como em listar_reunioes." } },
+            "required": ["resumo"] } },
         { "name": "transcrever", "description": "Transcreve no próprio PC, com o Whisper, um áudio (.wav, .mp3, .flac, .ogg). Sem caminho, usa a última gravação de gravar_audio. Funciona sem o Tpyo.",
           "inputSchema": { "type": "object", "properties": {
               "caminho": { "type": "string", "description": "Caminho completo do áudio (opcional)." } } } },
@@ -131,6 +136,7 @@ pub fn call(name: &str, args: &Value, p: &Paths) -> Option<Result<String, String
         "registar_minha_voz" => crate::generic::register_voice(p, args),
         "nomear_voz" => crate::generic::name_voice(p, args),
         "esquecer_voz" => crate::generic::forget_voice(p, args),
+        "guardar_resumo" => crate::generic::save_summary(p, args),
         "ler_ao_vivo" => crate::generic::read_live(args),
         "abrir_painel_ao_vivo" => crate::generic::open_panel(),
         "listar_reunioes" => list_meetings(p, args),

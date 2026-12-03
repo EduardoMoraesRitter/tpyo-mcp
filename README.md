@@ -4,6 +4,37 @@ Servidor **MCP** (Model Context Protocol) pequeno, em Rust, que deixa um agente 
 
 O protocolo MCP está escrito à mão (`src/protocol.rs`), só com `serde_json`, para se perceber como um MCP funciona.
 
+## Como funciona: que modelo faz o quê
+
+Não usa Python. O código é todo Rust. A fala e as vozes são tratadas por IA, mas a correr no próprio PC.
+
+| Parte | Modelo | O que faz |
+|---|---|---|
+| 1. Fala → texto | **Whisper** (rede neural; corre com o `whisper.cpp`, em C++) | Transforma a fala em texto |
+| 2a. Trechos de fala | **pyannote segmentation 3.0** (corre com o `sherpa-onnx`, em C++) | Acha quando alguém fala e quando a voz muda |
+| 2b. Impressão de voz | **WeSpeaker ResNet34** (também no `sherpa-onnx`) | Cria a "impressão da voz" de cada trecho: uma lista de 256 números |
+| 3. Regra de comparação | Sem IA, só conta: código Rust em `src/voz.rs` | Compara cada impressão com as vozes já conhecidas. Semelhança acima do limite (0,55): é a mesma pessoa. Abaixo: cria "Pessoa N" |
+| 4. Resumo | O modelo do agente que usa o MCP (Claude, etc.) | Lê a transcrição, escreve o resumo e guarda-o com `guardar_resumo` |
+
+Onde corre:
+
+- Tudo no próprio PC. O áudio não vai para a internet.
+- Só na primeira vez baixa os modelos (Whisper ~465 MB e vozes ~56 MB).
+- O resumo é a exceção: é escrito pelo agente, por isso o texto da transcrição vai para o serviço desse agente, como qualquer conversa com ele.
+
+Há modelos melhores? Há candidatos, ainda por testar aqui: o **Parakeet TDT v3** para a fala (mais rápido no CPU, segundo as fontes), e o **CAM++** ou o **ERes2NetV2** para a impressão de voz em falas curtas. A comparação, com fontes e o que não foi conferido, está em [pesquisa-modelos.md](pesquisa-modelos.md).
+
+## Resumo no fim da reunião (versão 0.9.0)
+
+Este MCP não tem um modelo de texto lá dentro. Quem resume é o próprio modelo do agente. Quando a transcrição acaba, o `estado` diz ao agente o que fazer a seguir (campo `a_seguir`):
+
+1. Ler a transcrição (`ler_transcricao`).
+2. Se houver vozes só com número, perguntar quem são e usar `nomear_voz`.
+3. Escrever o resumo: assunto, decisões, tarefas com responsável e prazo, pontos em aberto.
+4. Guardar com `guardar_resumo`: fica em `<reunião>.resumo.md`, ao lado da transcrição, e aparece no painel.
+
+Basta pedir *"para e faz o resumo"*.
+
 ## Quem disse cada frase (reuniões híbridas)
 
 Numa reunião há quem esteja **na sala** e quem esteja **online**. O MCP trata cada grupo pelo seu canal:
@@ -59,6 +90,7 @@ A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `es
 | `registar_minha_voz` | Grava 15 s da voz do dono, para o reconhecer na sala. Exige `confirmar: true` |
 | `nomear_voz` | Dá o nome certo a uma voz ("Sala – Pessoa 2" → "Maria"): troca no texto e guarda a voz para as próximas reuniões |
 | `esquecer_voz` | Apaga uma voz guardada; sem nome, lista as que há |
+| `guardar_resumo` | Guarda o resumo que o agente escreveu, ao lado da transcrição |
 | `transcrever` | Transcreve um áudio (`.wav`, `.mp3`, `.flac`, `.ogg`). Numa gravação deste MCP, refaz com os canais e os nomes |
 | `estado` | O que está a gravar agora |
 | `listar_reunioes` / `ler_transcricao` | As transcrições mais recentes e o texto de cada uma |
@@ -136,10 +168,10 @@ Como funciona, por bocado de ~15 s e por canal:
 
 1. A separação de vozes (pyannote) acha os trechos de fala e onde a voz muda.
 2. De cada trecho tira-se a **impressão de voz** (WeSpeaker, pela biblioteca `sherpa-onnx-c-api.dll` que já vem no pacote baixado; sem download novo).
-3. A impressão é comparada com a **galeria** das vozes já ouvidas na reunião. Parecida (0,7 ou mais): é essa pessoa. Diferente, num trecho de 2,5 s ou mais: pessoa nova.
+3. A impressão é comparada com a **galeria** das vozes já ouvidas na reunião. Parecida (0,55 ou mais): é essa pessoa. Diferente, num trecho de 2,5 s ou mais: pessoa nova.
 4. Com mais de uma voz no bocado, cada turno é transcrito à parte, para o Whisper não saltar falas.
 
-Medido em 03/12/2026 com vozes sintéticas: a mesma voz dá 0,81 a 0,97 de semelhança; vozes diferentes dão 0,43 a 0,63. Num PC com 70% do processador ocupado por outros programas, um bocado de 25 s levou 15 a 17 s a tratar.
+Medido em 03/12/2026 com vozes sintéticas: a mesma voz dá 0,81 a 0,97 de semelhança; vozes diferentes dão 0,43 a 0,63. O limite começou em 0,7; no primeiro teste com vozes reais, a mesma pessoa virava várias, e baixou para 0,55 (acima do máximo medido entre vozes diferentes contra a média de uma voz: 0,51). Num PC com 70% do processador ocupado por outros programas, um bocado de 25 s levou 15 a 17 s a tratar.
 
 Ver o texto ao vivo num terminal (além do painel no navegador):
 
@@ -155,7 +187,7 @@ C:\Ferramentas\tpyo-mcp.exe --simular-ao-vivo reuniao.wav sistema
 
 | Variável | Padrão | Para quê |
 |---|---|---|
-| `TPYO_MCP_LIMIAR_IMPRESSAO` | `0.7` | Semelhança mínima para ser a mesma pessoa. Menor = junta mais; maior = cria mais pessoas |
+| `TPYO_MCP_LIMIAR_IMPRESSAO` | `0.55` | Semelhança mínima para ser a mesma pessoa. Menor = junta mais; maior = cria mais pessoas |
 | `TPYO_MCP_VOZES_AO_VIVO` | ligado | `0` desliga a separação ao vivo (volta a "Sala"/"Online") |
 | `TPYO_MCP_DEBUG_VOZES` | desligado | Escreve no stderr as semelhanças e os tempos (só números) |
 
@@ -193,7 +225,7 @@ cargo test
 
 Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes inventadas. Não gravam nada.
 
-**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 22 passos, ~3 min depois dos downloads):
+**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 23 passos, ~3 min depois dos downloads):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe

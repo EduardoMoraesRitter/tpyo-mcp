@@ -112,6 +112,29 @@ pub fn live_page(text: &str, from: usize, recording: bool) -> String {
 }
 
 /// O estado da transcrição, para a ferramenta `estado`.
+/// O que o agente deve fazer quando a transcrição acaba. O resumo é feito pelo próprio modelo
+/// que usa este MCP (não há outro modelo aqui dentro para isso).
+pub const SUMMARY_HINT: &str = "Quando a transcrição estiver feita: 1) leia-a com ler_transcricao; 2) se houver vozes só com número (\"Sala – Pessoa 2\"), pergunte à pessoa quem são e use nomear_voz; 3) escreva um resumo em Markdown (assunto, decisões, tarefas com responsável e prazo, pontos em aberto), só com o que está na transcrição; 4) guarde-o com guardar_resumo e mostre-o à pessoa.";
+
+/// Guarda o resumo da reunião (escrito pelo agente) ao lado da transcrição: `<reunião>.resumo.md`.
+pub fn save_summary(p: &Paths, args: &Value) -> Result<String, String> {
+    let text = args.get("resumo").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if text.is_empty() {
+        return Err("Indique resumo: o texto do resumo, em Markdown.".into());
+    }
+    if text.len() > 200_000 {
+        return Err("O resumo é grande demais (máximo 200 KB).".into());
+    }
+    let mix = meeting_mix(p, args)?;
+    let known = mix.is_file() || !meeting_texts(&mix).is_empty();
+    if !known {
+        return Err(format!("Não encontrei a reunião \"{}\". Veja os nomes em listar_reunioes.", mix.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
+    }
+    let file = mix.with_extension("resumo.md");
+    std::fs::write(&file, format!("{text}\n")).map_err(|e| format!("Não consegui gravar o resumo: {e}"))?;
+    Ok(format!("Resumo guardado em {} (o painel ao vivo também o mostra). Ler depois: ler_transcricao com esse nome.", file.display()))
+}
+
 pub fn job_status() -> Value {
     match JOB.lock().ok().as_deref().and_then(|j| j.as_ref()) {
         None => json!({ "ativa": false }),
@@ -123,7 +146,10 @@ pub fn job_status() -> Value {
                 "ha_segundos": j.started.elapsed().as_secs(),
             });
             match &j.result {
-                Some(Ok(txt)) => v["transcricao"] = json!(txt),
+                Some(Ok(txt)) => {
+                    v["transcricao"] = json!(txt);
+                    v["a_seguir"] = json!(SUMMARY_HINT);
+                }
                 Some(Err(e)) => v["erro"] = json!(e),
                 None => {}
             }
@@ -432,7 +458,7 @@ pub fn stop_with(p: &Paths, transcrever: bool, motivo: Option<&str>) -> Result<S
         let name = done.mix.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let paths = p.clone();
         match run_in_background(&name, move || process(&paths, &done, &samples)) {
-            Ok(()) => msg.push_str(" A transcrever com os nomes, em segundo plano: veja estado (campo transcricao); no fim, use ler_transcricao."),
+            Ok(()) => msg.push_str(" A transcrever com os nomes, em segundo plano: veja estado (campo transcricao). No fim: ler_transcricao, depois um resumo guardado com guardar_resumo."),
             Err(e) => msg.push_str(&format!(" Não comecei a transcrição: {e}")),
         }
     }
@@ -957,6 +983,14 @@ mod tests {
         // Esquecer: lista, apaga pelo nome (sem olhar a maiúsculas), recusa quem não existe.
         let k = |n: &str| crate::voz::Known { name: n.into(), print: vec![0.5; 16] };
         crate::voz::save_known(&p.own, &[k("Maria"), k("Rui")]).unwrap();
+        // O resumo fica ao lado da transcrição da reunião pedida; sem texto ou sem reunião, recusa.
+        let r = save_summary(&p, &json!({"resumo": "# Resumo\n- Decisão: x", "reuniao": "Reunião A (2).txt"})).unwrap();
+        assert!(r.contains("Reunião A.resumo.md"), "{r}");
+        assert_eq!(std::fs::read_to_string(p.own.join("Reunião A.resumo.md")).unwrap(), "# Resumo\n- Decisão: x\n");
+        assert!(save_summary(&p, &json!({"resumo": " ", "reuniao": "Reunião A.txt"})).unwrap_err().contains("Indique resumo"));
+        assert!(save_summary(&p, &json!({"resumo": "x", "reuniao": "Não existe.txt"})).unwrap_err().contains("Não encontrei"));
+        assert!(save_summary(&p, &json!({"resumo": "x", "reuniao": "..\\fora.txt"})).unwrap_err().contains("só o nome"));
+        assert!(SUMMARY_HINT.contains("guardar_resumo") && SUMMARY_HINT.contains("nomear_voz"));
         assert!(forget_voice(&p, &json!({})).unwrap().contains("Maria, Rui"));
         assert!(forget_voice(&p, &json!({"nome": "maria"})).unwrap().contains("Guardadas: Rui"));
         assert!(forget_voice(&p, &json!({"nome": "Ana"})).unwrap_err().contains("Não há voz"));

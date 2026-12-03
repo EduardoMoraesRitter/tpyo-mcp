@@ -26,7 +26,7 @@ pub fn handle(line: &str, paths: &Paths) -> Option<String> {
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "tpyo-mcp", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Grava a tela e o áudio de reuniões com o Tpyo e lê as transcrições. Só grave quando a pessoa pedir; as ferramentas de gravar exigem confirmar=true."
+                "instructions": format!("Grava o áudio de reuniões, transcreve no próprio PC com quem disse cada frase, e lê as transcrições. Só grave quando a pessoa pedir; as ferramentas de gravar exigem confirmar=true. {}", crate::generic::SUMMARY_HINT)
             }),
         ),
         "ping" => ok(id, json!({})),
@@ -85,6 +85,7 @@ mod tests {
                 "registar_minha_voz",
                 "nomear_voz",
                 "esquecer_voz",
+                "guardar_resumo",
                 "transcrever",
                 "listar_reunioes",
                 "ler_transcricao",

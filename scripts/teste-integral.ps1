@@ -220,6 +220,11 @@ try {
         Skip '13. só pelo timbre' 'só uma voz neste PC: não há duas pessoas para separar'
     }
 
+    # 13b: no fim, o estado diz ao agente para resumir; o resumo guarda-se ao lado da transcrição.
+    $st = (Tool 'estado' @{}).Text | ConvertFrom-Json
+    $r = Tool 'guardar_resumo' @{ resumo = "# Resumo de teste`n- Decisão: assinar o contrato até sexta-feira."; reuniao = $job.transcricao }
+    Check '13b. resumo: o estado pede-o e guardar_resumo grava-o' (($st.transcricao.a_seguir -match 'guardar_resumo') -and (-not $r.Error) -and (Test-Path "$tmp\Reuniao sintetica.resumo.md")) $r.Text
+
     $list = (Tool 'listar_reunioes' @{ limite = 10 }).Text | ConvertFrom-Json
     Check '14. listar_reunioes' ($list.reunioes.Count -ge 2) ("$($list.reunioes.Count) transcrições")
 

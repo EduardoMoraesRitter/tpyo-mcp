@@ -1,6 +1,6 @@
 [package]
 name = "tpyo-mcp"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "Servidor MCP pequeno que deixa um agente de IA gravar a tela e o áudio de reuniões (Zoom, Teams, Meet) com o Tpyo e ler as transcrições."
 license = "MIT"

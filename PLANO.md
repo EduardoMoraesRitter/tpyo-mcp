@@ -168,3 +168,12 @@ Pedido do Eduardo (foto de outra sessão): depois de dizer quem é a "Sala – P
 Prova do medidor: uma voz diferente da guardada nunca recebe o nome guardado.
 
 Por testar: nomear uma voz a meio de uma gravação real; vozes reais (só medi com vozes sintéticas).
+
+## Fase 8: resumo no fim, explicação dos modelos e limite 0,55 (pedido de 03/12/2026, versão 0.9.0)
+
+- [x] 1. README: secção "Como funciona: que modelo faz o quê" (Whisper, pyannote, WeSpeaker, regra em Rust, resumo pelo agente).
+- [x] 2. Pesquisa "há modelos melhores?" em `pesquisa-modelos.md`, com fontes e o que não foi conferido. Candidatos por testar: Parakeet TDT v3 (fala), CAM++ e ERes2NetV2 (impressão de voz).
+- [x] 3. Resumo pelo próprio modelo do agente: `estado.transcricao.a_seguir` e as instruções do MCP dizem o que fazer; ferramenta `guardar_resumo` grava `<reunião>.resumo.md`; o painel mostra-o.
+- [x] 4. Limite da mesma voz: 0,7 → 0,55. Motivo: no primeiro teste real (PC do colega), com 0,7 a mesma pessoa virava várias, e com 0,5 ficou melhor. 0,55 fica acima do máximo medido entre vozes diferentes (0,51).
+- [x] 5. Teste integral: passo 13b. 23 de 23 passos OK.
+- [ ] 6. Testar o Parakeet TDT v3 e o CAM++ no teste integral e numa gravação real, e comparar com os atuais.
