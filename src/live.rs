@@ -41,6 +41,10 @@ const LOUD_RMS: f64 = 0.05;
 /// Aviso para quem usa o PC (microfone fraco). Lido pelo `estado`.
 pub static WARNING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Trinco das escritas no ficheiro ao vivo: a thread acrescenta linhas e o `nomear_voz` reescreve
+/// o ficheiro; sem o trinco, uma linha acrescentada a meio da troca perdia-se.
+pub static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// O aviso atual (ex.: microfone fraco), se houver.
 pub fn warning() -> Option<String> {
     WARNING.lock().ok().and_then(|w| w.clone())
@@ -363,6 +367,7 @@ fn step(
                     );
                 }
                 if !text.is_empty() {
+                    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(out) {
                         let _ = f.write_all(text.as_bytes());
                     }

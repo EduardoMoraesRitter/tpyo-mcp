@@ -32,56 +32,187 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
 }
 
-/// As vozes já ouvidas num canal: cada uma com a média das suas impressões.
+/// Uma voz com nome, guardada entre reuniões (`vozes.json`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    pub name: String,
+    pub print: Vec<f32>,
+}
+
+/// O ficheiro das vozes com nome, na pasta das gravações.
+pub fn known_path(dir: &Path) -> PathBuf {
+    dir.join("vozes.json")
+}
+
+pub fn parse_known(text: &str) -> Vec<Known> {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    v.get("vozes")
+        .and_then(|x| x.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|k| {
+                    let name = k.get("nome")?.as_str()?.trim().to_string();
+                    let print: Vec<f32> = k.get("impressao")?.as_array()?.iter().filter_map(|n| n.as_f64().map(|n| n as f32)).collect();
+                    (!name.is_empty() && print.len() >= 16).then_some(Known { name, print })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn load_known(dir: &Path) -> Vec<Known> {
+    std::fs::read_to_string(known_path(dir)).map(|t| parse_known(&t)).unwrap_or_default()
+}
+
+pub fn save_known(dir: &Path, list: &[Known]) -> std::io::Result<()> {
+    let vozes: Vec<serde_json::Value> = list.iter().map(|k| serde_json::json!({ "nome": k.name, "impressao": k.print })).collect();
+    std::fs::write(known_path(dir), serde_json::json!({ "vozes": vozes }).to_string())
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Guarda (ou substitui) a voz com este nome. Se a impressão nova é da mesma voz que a
+/// guardada, fica a média das duas (mais segura); se não, a nova substitui.
+pub fn upsert_known(list: &mut Vec<Known>, name: &str, print: Vec<f32>, threshold: f32) {
+    match list.iter_mut().find(|k| same_name(&k.name, name)) {
+        Some(k) if cosine(&k.print, &print) >= threshold => {
+            for (x, y) in k.print.iter_mut().zip(&print) {
+                *x = (*x + y) / 2.0;
+            }
+        }
+        Some(k) => k.print = print,
+        None => list.push(Known { name: name.trim().to_string(), print }),
+    }
+}
+
+/// O nome da voz guardada mais parecida com esta impressão, se passar o limiar.
+pub fn best_known<'a>(list: &'a [Known], e: &[f32], threshold: f32) -> Option<&'a str> {
+    list.iter().map(|k| (cosine(&k.print, e), k)).filter(|(s, _)| *s >= threshold).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, k)| k.name.as_str())
+}
+
+struct Voice {
+    /// A média das impressões desta voz.
+    center: Vec<f32>,
+    count: f32,
+    name: Option<String>,
+}
+
+/// As vozes já ouvidas num canal: cada uma com a média das suas impressões e, se for
+/// conhecida, o nome.
 #[derive(Default)]
 pub struct Gallery {
-    voices: Vec<(Vec<f32>, f32)>,
+    voices: Vec<Voice>,
 }
 
 /// Máximo de vozes por canal: acima disto, uma voz nova fica com a mais parecida.
-const MAX_VOICES: usize = 12;
+const MAX_VOICES: usize = 24;
 /// Só um trecho com pelo menos estes segundos de fala cria uma voz nova: a impressão de um
 /// trecho curto é pouco segura, e criaria pessoas que não existem.
 pub const NEW_VOICE_SECS: f64 = 2.5;
 
 impl Gallery {
-    /// Uma galeria que já conhece uma voz (a do dono): ela fica com o número 0.
-    pub fn with_first(e: Vec<f32>) -> Gallery {
-        Gallery { voices: vec![(e, 1.0)] }
-    }
-
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.voices.len()
+    }
+
+    /// Junta as vozes com nome: uma voz já ouvida e ainda sem nome que seja a mesma ganha o
+    /// nome; uma voz com esse nome é atualizada; senão entra como voz nova.
+    pub fn sync_known(&mut self, known: &[Known], threshold: f32) {
+        for k in known {
+            if let Some(v) = self.voices.iter_mut().find(|v| v.name.as_deref().is_some_and(|n| same_name(n, &k.name))) {
+                v.center = k.print.clone();
+                continue;
+            }
+            let best = self
+                .voices
+                .iter_mut()
+                .filter(|v| v.name.is_none())
+                .map(|v| (cosine(&v.center, &k.print), v))
+                .filter(|(s, _)| *s >= threshold)
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            match best {
+                Some((_, v)) => v.name = Some(k.name.clone()),
+                None => self.voices.push(Voice { center: k.print.clone(), count: 1.0, name: Some(k.name.clone()) }),
+            }
+        }
+    }
+
+    /// O nome da voz `i`: o guardado, ou `None` com o número dela entre as vozes sem nome
+    /// (1, 2, 3…, pela ordem em que apareceram).
+    pub fn who(&self, i: usize) -> Result<&str, usize> {
+        match self.voices.get(i).and_then(|v| v.name.as_deref()) {
+            Some(n) => Ok(n),
+            None => Err(self.voices.iter().take(i + 1).filter(|v| v.name.is_none()).count().max(1)),
+        }
+    }
+
+    fn similarities(&self, e: &[f32]) -> Vec<f32> {
+        self.voices.iter().map(|v| cosine(&v.center, e)).collect()
     }
 
     /// O número da voz desta impressão: uma já conhecida (a mais parecida, se passar o limiar)
     /// ou uma nova. A média da voz conhecida é atualizada. Com `can_create` falso (trecho
     /// curto), nunca cria: fica com a mais parecida, se houver alguma.
     pub fn assign(&mut self, e: &[f32], threshold: f32, can_create: bool) -> usize {
-        let best = self
-            .voices
-            .iter()
-            .enumerate()
-            .map(|(i, (c, _))| (i, cosine(c, e)))
-            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let best = self.similarities(e).into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
         match best {
             Some((i, sim)) if sim >= threshold || !can_create || self.voices.len() >= MAX_VOICES => {
-                let (c, n) = &mut self.voices[i];
-                if sim >= threshold {
-                    for (x, y) in c.iter_mut().zip(e) {
-                        *x = (*x * *n + y) / (*n + 1.0);
+                let v = &mut self.voices[i];
+                // A impressão de uma voz com nome (guardada de propósito) não se mexe.
+                if sim >= threshold && v.name.is_none() {
+                    for (x, y) in v.center.iter_mut().zip(e) {
+                        *x = (*x * v.count + y) / (v.count + 1.0);
                     }
-                    *n += 1.0;
+                    v.count += 1.0;
                 }
                 i
             }
             _ => {
-                self.voices.push((e.to_vec(), 1.0));
+                self.voices.push(Voice { center: e.to_vec(), count: 1.0, name: None });
                 self.voices.len() - 1
             }
         }
     }
+}
+
+/// A impressão de voz de cada conjunto de trechos (`ranges`, em segundos) de um áudio 16 kHz.
+/// `None` onde há menos de `NEW_VOICE_SECS` de fala, ou se não deu.
+pub fn prints_of(audio: &[i16], groups: &[Vec<(f64, f64)>]) -> Vec<Option<Vec<f32>>> {
+    let none = || vec![None; groups.len()];
+    let Ok((dll, model)) = crate::diarize::c_api() else { return none() };
+    let tmp = crate::diarize::ascii_path(&std::env::temp_dir()).join(format!(
+        "tpyo-mcp-impressoes-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    if std::fs::create_dir_all(&tmp).is_err() {
+        return none();
+    }
+    let mut files = Vec::new();
+    for (i, ranges) in groups.iter().enumerate() {
+        let mut own: Vec<i16> = Vec::new();
+        for &(a, b) in ranges {
+            let (a, b) = ((a.max(0.0) * 16_000.0) as usize, ((b.max(0.0) * 16_000.0) as usize).min(audio.len()));
+            // No máximo 60 s por voz: chega para a impressão.
+            if a < b && own.len() < 60 * 16_000 {
+                own.extend_from_slice(&audio[a..b]);
+            }
+        }
+        if (own.len() as f64) < NEW_VOICE_SECS * 16_000.0 {
+            own.clear();
+        }
+        let f = tmp.join(format!("g{i}.wav"));
+        let mut bytes = crate::audio::wav_header(own.len() as u32).to_vec();
+        bytes.extend(own.iter().flat_map(|x| x.to_le_bytes()));
+        let _ = std::fs::write(&f, bytes);
+        files.push(f);
+    }
+    let out = embed(&dll, &model, &files).unwrap_or_else(|_| none());
+    let _ = std::fs::remove_dir_all(&tmp);
+    out
 }
 
 /// As amostras de um `.wav` PCM de 16 bits: procura o bloco `data` (o cabeçalho nem sempre tem
@@ -108,41 +239,64 @@ pub fn wav_samples(bytes: &[u8]) -> Option<Vec<i16>> {
 pub struct LiveVoices {
     room: Gallery,
     online: Gallery,
-    /// A amostra da voz do dono, ainda por ler (só na primeira vez que o microfone tem fala).
+    /// A pasta das gravações (onde está o `vozes.json`).
+    dir: PathBuf,
+    /// A amostra da voz do dono, ainda por ler (só na primeira vez).
     owner_sample: Option<PathBuf>,
     owner_name: String,
-    /// A voz 0 da sala é a do dono?
-    has_owner: bool,
+    owner: Option<Known>,
+    /// A data do `vozes.json` da última leitura: relê-se quando muda (ex.: `nomear_voz`).
+    known_at: Option<std::time::SystemTime>,
+    first: bool,
     threshold: f32,
     tmp: PathBuf,
 }
 
 impl LiveVoices {
-    pub fn new(owner_sample: Option<PathBuf>, owner_name: String) -> LiveVoices {
+    pub fn new(dir: &Path, owner_sample: Option<PathBuf>, owner_name: String) -> LiveVoices {
         let tmp = crate::diarize::ascii_path(&std::env::temp_dir()).join(format!("tpyo-mcp-vozes-vivo-{}", std::process::id()));
         LiveVoices {
             room: Gallery::default(),
             online: Gallery::default(),
+            dir: dir.to_path_buf(),
             owner_sample: owner_sample.filter(|p| p.is_file()),
             owner_name,
-            has_owner: false,
+            owner: None,
+            known_at: None,
+            first: true,
             threshold: same_voice_threshold(),
             tmp,
         }
+    }
+
+    /// Lê as vozes com nome (na primeira vez e sempre que o `vozes.json` muda).
+    fn sync(&mut self, dll: &Path, model: &Path) {
+        if let Some(sample) = self.owner_sample.take() {
+            if let Some(print) = embed(dll, model, &[sample]).ok().and_then(|mut v| v.pop().flatten()) {
+                self.owner = Some(Known { name: self.owner_name.clone(), print });
+            }
+        }
+        let at = std::fs::metadata(known_path(&self.dir)).and_then(|m| m.modified()).ok();
+        if !self.first && at == self.known_at {
+            return;
+        }
+        (self.first, self.known_at) = (false, at);
+        let mut known = load_known(&self.dir);
+        // A voz registada com `registar_minha_voz` vale se não houver uma guardada com o nome do dono.
+        if let Some(o) = &self.owner {
+            if !known.iter().any(|k| same_name(&k.name, &o.name)) {
+                known.push(o.clone());
+            }
+        }
+        self.room.sync_known(&known, self.threshold);
+        self.online.sync_known(&known, self.threshold);
     }
 
     /// Os turnos de um bocado (`.wav` 16 kHz mono). `None` se a separação não deu: a linha sai
     /// sem pessoa ("Sala"/"Online"), como antes.
     pub fn turns(&mut self, source: Source, wav: &Path) -> Option<Vec<Turn>> {
         let (dll, model) = crate::diarize::c_api().ok()?;
-        if source == Source::Mic {
-            if let Some(sample) = self.owner_sample.take() {
-                if let Some(e) = embed(&dll, &model, &[sample]).ok().and_then(|mut v| v.pop().flatten()) {
-                    self.room = Gallery::with_first(e);
-                    self.has_owner = true;
-                }
-            }
-        }
+        self.sync(&dll, &model);
         // A separação dá os trechos de fala e onde a voz muda. Quem é quem decide-se trecho a
         // trecho, pela impressão de voz contra a galeria: num bocado curto (19 s), o agrupamento
         // da própria separação juntou duas vozes numa só (medido em 03/12/2026).
@@ -166,7 +320,7 @@ impl LiveVoices {
         let prints = embed(&dll, &model, &files);
         let _ = std::fs::remove_dir_all(&self.tmp);
         let prints = prints.ok()?;
-        let (has_owner, threshold) = (self.has_owner, self.threshold);
+        let threshold = self.threshold;
         let gallery = if source == Source::Mic { &mut self.room } else { &mut self.online };
         let debug = std::env::var_os("TPYO_MCP_DEBUG_VOZES").is_some();
         // Primeiro os trechos longos (impressão mais segura; só eles criam vozes novas), pela
@@ -180,7 +334,7 @@ impl LiveVoices {
             let secs = segs[i].end - segs[i].start;
             if debug {
                 // Só números (sem nomes nem texto): semelhança com cada voz já conhecida.
-                let sims: Vec<String> = gallery.voices.iter().map(|(c, _)| format!("{:.2}", cosine(c, e))).collect();
+                let sims: Vec<String> = gallery.similarities(e).iter().map(|x| format!("{x:.2}")).collect();
                 eprintln!("tpyo-mcp: trecho de {secs:.1} s: semelhanças [{}]", sims.join(", "));
             }
             ids[i] = Some(gallery.assign(e, threshold, secs >= NEW_VOICE_SECS));
@@ -193,19 +347,19 @@ impl LiveVoices {
             .filter_map(|(s, id)| {
                 let mid = (s.start + s.end) / 2.0;
                 let voice = id.or_else(|| known.iter().min_by(|a, b| (a.0 - mid).abs().total_cmp(&(b.0 - mid).abs())).map(|k| k.1))?;
-                Some(Turn { start: s.start, end: s.end, voice, label: voice_label(source, voice, has_owner, &self.owner_name) })
+                Some(Turn { start: s.start, end: s.end, voice, label: voice_label(source, gallery.who(voice)) })
             })
             .collect();
         (!turns.is_empty()).then_some(turns)
     }
 }
 
-/// O nome ao vivo de uma voz, só pelo timbre.
-pub fn voice_label(source: Source, voice: usize, has_owner: bool, owner: &str) -> String {
-    match source {
-        Source::Mic if has_owner && voice == 0 => owner.to_string(),
-        Source::Mic => format!("Sala – Pessoa {}", if has_owner { voice } else { voice + 1 }),
-        Source::System => format!("Online – Pessoa {}", voice + 1),
+/// O nome ao vivo de uma voz, só pelo timbre: o nome guardado, ou "Pessoa N".
+pub fn voice_label(source: Source, who: Result<&str, usize>) -> String {
+    match (who, source) {
+        (Ok(name), _) => name.to_string(),
+        (Err(n), Source::Mic) => format!("Sala – Pessoa {n}"),
+        (Err(n), Source::System) => format!("Online – Pessoa {n}"),
     }
 }
 
@@ -378,20 +532,38 @@ mod tests {
         let mut one = Gallery::default();
         let ids: Vec<usize> = (0..6).map(|i| one.assign(&a(i as f32 * 0.1), 0.5, true)).collect();
         assert_eq!((ids, one.len()), (vec![0; 6], 1));
-        // A voz do dono fica com o 0.
-        let mut owner = Gallery::with_first(a(0.0));
-        assert_eq!((owner.assign(&b(0.0), 0.5, true), owner.assign(&a(0.1), 0.5, true)), (1, 0));
         // Um trecho curto nunca cria uma pessoa: fica com a mais parecida.
-        assert_eq!((owner.assign(&b(0.0), 0.99, false), owner.len()), (1, 2));
+        assert_eq!((g.assign(&a(0.9), 0.99, false), g.len()), (0, 2));
         let mut empty = Gallery::default();
         assert_eq!(empty.assign(&a(0.0), 0.5, false), 0, "galeria vazia: a primeira voz entra sempre");
-        // Limiar medido: a mesma voz (0,86+) junta-se; vozes diferentes (até 0,63) não.
-        assert!(SAME_VOICE > 0.63 && SAME_VOICE < 0.86);
-        // Nomes pelo timbre.
-        assert_eq!(voice_label(Source::Mic, 0, true, "Edu"), "Edu");
-        assert_eq!(voice_label(Source::Mic, 1, true, "Edu"), "Sala – Pessoa 1");
-        assert_eq!(voice_label(Source::Mic, 0, false, "Edu"), "Sala – Pessoa 1");
-        assert_eq!(voice_label(Source::System, 1, false, "Edu"), "Online – Pessoa 2");
+        // Limiar medido: a mesma voz (0,81+) junta-se; vozes diferentes (até 0,63) não.
+        assert!(SAME_VOICE > 0.63 && SAME_VOICE < 0.81);
+        // Vozes com nome: a conhecida sai pelo nome; "Pessoa N" conta só as sem nome.
+        let c = |k: f32| -> Vec<f32> { let mut v = vec![0.0; 16]; v[9] = 1.0; v[10] = k; v };
+        let mut room = Gallery::default();
+        room.sync_known(&[Known { name: "Edu".into(), print: a(0.0) }], 0.5);
+        let ids: Vec<usize> = [b(0.0), a(0.1), c(0.0)].iter().map(|e| room.assign(e, 0.5, true)).collect();
+        assert_eq!(ids, vec![1, 0, 2]);
+        assert_eq!((room.who(0), room.who(1), room.who(2)), (Ok("Edu"), Err(1), Err(2)));
+        assert_eq!(voice_label(Source::Mic, room.who(0)), "Edu");
+        assert_eq!(voice_label(Source::Mic, room.who(2)), "Sala – Pessoa 2");
+        assert_eq!(voice_label(Source::System, Err(2)), "Online – Pessoa 2");
+        // A meio da reunião, a "Pessoa 2" ganha nome (nomear_voz): a voz já ouvida fica com ele.
+        room.sync_known(&[Known { name: "Edu".into(), print: a(0.0) }, Known { name: "Maria".into(), print: c(0.1) }], 0.5);
+        assert_eq!((room.who(2), room.who(1), room.len()), (Ok("Maria"), Err(1), 3));
+        // Prova do medidor: uma voz diferente da guardada nunca recebe o nome guardado.
+        let known = vec![Known { name: "Maria".into(), print: c(0.0) }];
+        assert_eq!(best_known(&known, &c(0.2), 0.7), Some("Maria"));
+        assert_eq!(best_known(&known, &b(0.0), 0.7), None);
+        // Guardar e ler; o mesmo nome (sem olhar a maiúsculas) atualiza em vez de duplicar.
+        let mut list = parse_known(r#"{"vozes":[{"nome":" Maria ","impressao":[0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0]},{"nome":"","impressao":[1]},{"lixo":1}]}"#);
+        assert_eq!(list, vec![Known { name: "Maria".into(), print: c(0.0) }]);
+        upsert_known(&mut list, "maria", c(0.2), 0.7);
+        upsert_known(&mut list, "Rui", b(0.0), 0.7);
+        assert_eq!((list.len(), list[0].print[10]), (2, 0.1), "a mesma voz: média das duas impressões");
+        upsert_known(&mut list, "Maria", b(0.0), 0.7);
+        assert_eq!(list[0].print, b(0.0), "outra voz com o mesmo nome: substitui");
+        assert_eq!(parse_known("lixo"), vec![]);
         // O bloco `data` pode não estar no byte 44 (voz sintética do Windows: 46).
         let mut w = b"RIFF\0\0\0\0WAVEfmt \x12\0\0\0".to_vec();
         w.extend([0u8; 18]);

@@ -57,6 +57,8 @@ A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `es
 | `parar_audio` | Para, grava os `.wav` e transcreve com os nomes (se `transcrever` não for `false`) |
 | `ler_ao_vivo` | Lê o texto da transcrição feita durante a gravação. Com `desde_linha`, devolve só as linhas novas |
 | `registar_minha_voz` | Grava 15 s da voz do dono, para o reconhecer na sala. Exige `confirmar: true` |
+| `nomear_voz` | Dá o nome certo a uma voz ("Sala – Pessoa 2" → "Maria"): troca no texto e guarda a voz para as próximas reuniões |
+| `esquecer_voz` | Apaga uma voz guardada; sem nome, lista as que há |
 | `transcrever` | Transcreve um áudio (`.wav`, `.mp3`, `.flac`, `.ogg`). Numa gravação deste MCP, refaz com os canais e os nomes |
 | `estado` | O que está a gravar agora |
 | `listar_reunioes` / `ler_transcricao` | As transcrições mais recentes e o texto de cada uma |
@@ -111,6 +113,22 @@ Variáveis de ambiente (todas opcionais):
 | `TPYO_EXE` | `tpyo.exe` (no `PATH`) | O Tpyo, se estiver instalado |
 | `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
 | `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
+
+## Dar nome a uma voz (versão 0.8.0)
+
+Quando o texto mostra "Sala – Pessoa 2", diga ao agente quem é: *"a Pessoa 2 é a Maria"* ou *"a Pessoa 1 sou eu"*. A ferramenta `nomear_voz`:
+
+1. Troca o nome no texto ao vivo e na transcrição da reunião. O painel atualiza sozinho.
+2. Guarda a **impressão da voz** com esse nome, em `vozes.json` na pasta das gravações.
+3. Nas falas seguintes da mesma reunião, e nas próximas reuniões, essa voz já aparece com o nome (ao vivo e na transcrição completa).
+
+Para o dono do PC, isto substitui o `registar_minha_voz`: usa as falas já gravadas.
+
+- A impressão de voz é um dado biométrico. **Guarde a voz de outra pessoa só com o consentimento dela.** Fica só neste PC.
+- `esquecer_voz` apaga uma voz guardada; sem nome, lista as que há.
+- `guardar: false` troca só o texto, sem guardar a voz.
+- A voz precisa de pelo menos 2,5 s de fala na reunião para ser guardada.
+- O nome que o Teams mostra continua a mandar no canal online.
 
 ## Quem fala em tempo real (versão 0.7.0)
 
@@ -175,13 +193,13 @@ cargo test
 
 Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes inventadas. Não gravam nada.
 
-**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 18 passos, ~2 min depois dos downloads):
+**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 22 passos, ~3 min depois dos downloads):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe
 ```
 
-Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Escolhe as vozes instaladas no PC (prefere a Maria e a David; se só houver uma voz, os passos de duas pessoas ficam N/A, sem falhar). `-UmaVoz` força o modo de uma voz só. Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar. Os passos 15 e 16 testam quem fala **ao vivo**, sem som: uma voz em 4 falas tem de ficar uma pessoa só, e duas vozes a alternar têm de dar "Pessoa 1, 2, 1, 2".
+Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Escolhe as vozes instaladas no PC (prefere a Maria e a David; se só houver uma voz, os passos de duas pessoas ficam N/A, sem falhar). `-UmaVoz` força o modo de uma voz só. Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar. Os passos 15 e 16 testam quem fala **ao vivo**, sem som: uma voz em 4 falas tem de ficar uma pessoa só, e duas vozes a alternar têm de dar "Pessoa 1, 2, 1, 2". Os passos 17 a 20 dão nome a uma voz, conferem que ela sai com o nome noutra reunião (completa e ao vivo) e que a outra voz nunca recebe esse nome, e apagam-na.
 
 ## Licença
 

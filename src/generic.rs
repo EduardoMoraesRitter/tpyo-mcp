@@ -185,7 +185,7 @@ fn live_separator(p: &Paths) -> Option<crate::live::Separator> {
     if std::env::var("TPYO_MCP_VOZES_AO_VIVO").is_ok_and(|v| matches!(v.trim(), "0" | "nao" | "não" | "false")) {
         return None;
     }
-    let mut voices = crate::voz::LiveVoices::new(Some(owner_sample(p)), owner_name());
+    let mut voices = crate::voz::LiveVoices::new(&p.own, Some(owner_sample(p)), owner_name());
     Some(Box::new(move |source, wav: &Path| voices.turns(source, wav)))
 }
 
@@ -468,6 +468,237 @@ pub fn register_voice(p: &Paths, args: &Value) -> Result<String, String> {
     ))
 }
 
+/// É um nome dado só pelo timbre ("Sala – Pessoa 2", "Online – Pessoa 1")?
+pub fn is_numbered(who: &str) -> bool {
+    ["Sala – Pessoa ", "Online – Pessoa "].iter().any(|p| who.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Dá o nome guardado (`vozes.json`) às vozes deste canal que ainda só têm número (ou nenhum
+/// nome). Uma voz que o Teams já nomeou, ou a do dono, fica como está.
+fn apply_known(p: &Paths, wav: &Path, segs: &[Seg], labels: &mut std::collections::HashMap<String, String>) {
+    let known = crate::voz::load_known(&p.own);
+    let voices: Vec<String> = diarize::by_talk_time(segs).into_iter().filter(|v| labels.get(v).is_none_or(|l| is_numbered(l))).collect();
+    if known.is_empty() || voices.is_empty() {
+        return;
+    }
+    let Some(audio) = read_wav(wav) else { return };
+    let groups: Vec<Vec<(f64, f64)>> = voices.iter().map(|v| segs.iter().filter(|s| &s.speaker == v).map(|s| (s.start, s.end)).collect()).collect();
+    let threshold = crate::voz::same_voice_threshold();
+    for (v, print) in voices.iter().zip(crate::voz::prints_of(&audio, &groups)) {
+        if let Some(name) = print.and_then(|e| crate::voz::best_known(&known, &e, threshold).map(str::to_string)) {
+            labels.insert(v.clone(), name);
+        }
+    }
+}
+
+/// As linhas `[mm:ss] Nome: texto` de uma transcrição: (segundo, nome).
+pub fn speaker_lines(text: &str) -> Vec<(f64, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (clock, rest) = l.strip_prefix('[')?.split_once("] ")?;
+            let mut secs = 0.0;
+            for part in clock.split(':') {
+                secs = secs * 60.0 + part.parse::<u32>().ok()? as f64;
+            }
+            let (who, _) = rest.split_once(": ")?;
+            Some((secs, who.to_string()))
+        })
+        .collect()
+}
+
+/// Os trechos (em segundos) em que `who` fala, segundo o texto: do início da linha dele até à
+/// linha seguinte, no máximo 20 s.
+pub fn ranges_of(lines: &[(f64, String)], who: &str) -> Vec<(f64, f64)> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.1 == who)
+        .map(|(i, l)| (l.0, lines.get(i + 1).map(|n| n.0).filter(|&n| n > l.0).unwrap_or(l.0 + 15.0).min(l.0 + 20.0)))
+        .collect()
+}
+
+/// Troca o nome `from` por `to` nas linhas `[mm:ss] from: …`. Devolve o texto novo e quantas trocou.
+pub fn rename_in(text: &str, from: &str, to: &str) -> (String, usize) {
+    let mut n = 0;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let hit = line.strip_prefix('[').and_then(|l| l.split_once("] ")).and_then(|(clock, rest)| Some((clock, rest.strip_prefix(from)?.strip_prefix(": ")?)));
+        match hit {
+            Some((clock, said)) => {
+                n += 1;
+                out.push_str(&format!("[{clock}] {to}: {said}"));
+            }
+            None => out.push_str(line),
+        }
+    }
+    (out, n)
+}
+
+fn valid_who(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 60 && !s.contains([':', '[', ']', '\n', '\r', '"', '\\', '/'])
+}
+
+fn rewrite(file: &Path, from: &str, to: &str) -> usize {
+    let _guard = crate::live::FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(text) = std::fs::read_to_string(file) else { return 0 };
+    let (new, n) = rename_in(&text, from, to);
+    if n > 0 && std::fs::write(file, new).is_err() {
+        return 0;
+    }
+    n
+}
+
+/// O áudio de um canal da reunião: o `.wav` (depois de parar) ou o `.raw` (a gravar).
+fn channel_audio(mix: &Path, source: Source) -> Option<Vec<i16>> {
+    read_wav(&mix.with_extension(format!("{}.wav", source.word()))).or_else(|| {
+        let b = std::fs::read(mix.with_extension(format!("{}.raw", source.word()))).ok()?;
+        Some(b.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect())
+    })
+}
+
+/// A reunião de que se fala: a pedida pelo nome, a que está a gravar, ou a última.
+fn meeting_mix(p: &Paths, args: &Value) -> Result<PathBuf, String> {
+    if let Some(name) = args.get("reuniao").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if name.contains(['/', '\\', ':']) || name.contains("..") {
+            return Err("Em reuniao, indique só o nome do ficheiro, como aparece em listar_reunioes.".into());
+        }
+        // "Reunião X.txt", "Reunião X (2).txt" ou "Reunião X.ao-vivo.txt" -> "Reunião X.wav".
+        let mut stem = name.trim_end_matches(".txt").trim_end_matches(".wav").trim_end_matches(".ao-vivo").to_string();
+        if let Some(i) = stem.rfind(" (") {
+            if stem.ends_with(')') && stem[i + 2..stem.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+                stem.truncate(i);
+            }
+        }
+        return Ok(p.own.join(format!("{stem}.wav")));
+    }
+    if let Some(l) = CURRENT.lock().ok().and_then(|c| c.as_ref().map(|l| l.rec.wav.clone())) {
+        return Ok(l);
+    }
+    if let Some(w) = LAST_WAV.lock().ok().and_then(|l| l.clone()) {
+        return Ok(w);
+    }
+    LIVE_FILE.lock().ok().and_then(|l| l.clone()).map(|(f, _)| f.with_extension("").with_extension("wav")).ok_or_else(|| "Não sei de que reunião: indique reuniao (o nome em listar_reunioes).".to_string())
+}
+
+/// Os textos de uma reunião: o ao vivo e as transcrições completas ("X.txt", "X (2).txt").
+fn meeting_texts(mix: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (mix.parent(), mix.file_stem().map(|s| s.to_string_lossy().into_owned())) else { return Vec::new() };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| {
+            let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            n == format!("{stem}.txt") || n == format!("{stem}.ao-vivo.txt") || (n.starts_with(&format!("{stem} (")) && n.ends_with(").txt"))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Dá nome a uma voz: troca o nome nos textos da reunião e guarda a impressão da voz, para a
+/// reconhecer nas próximas reuniões.
+pub fn name_voice(p: &Paths, args: &Value) -> Result<String, String> {
+    let text_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let (from, to) = (text_arg("de"), text_arg("para"));
+    if !valid_who(&from) || !valid_who(&to) {
+        return Err("Indique de (o nome que aparece no texto, ex.: \"Sala – Pessoa 2\") e para (o nome certo, até 60 letras, sem : [ ] \" / \\).".into());
+    }
+    if from == to {
+        return Err("de e para são iguais.".into());
+    }
+    let mix = meeting_mix(p, args)?;
+    let files = meeting_texts(&mix);
+    let recording = CURRENT.lock().map(|c| c.as_ref().is_some_and(|l| l.rec.wav == mix)).unwrap_or(false);
+    // O texto que a pessoa está a ver: a gravar, o ao vivo; depois, a transcrição completa mais recente.
+    let is_live = |f: &PathBuf| f.to_string_lossy().ends_with(".ao-vivo.txt");
+    let has = |f: &PathBuf| std::fs::read_to_string(f).map(|t| speaker_lines(&t).iter().any(|l| l.1 == from)).unwrap_or(false);
+    // O ficheiro pedido pelo nome manda; senão, a transcrição completa mais recente; senão, o ao vivo.
+    let asked = args.get("reuniao").and_then(Value::as_str).map(|n| p.own.join(n.trim())).filter(|f| files.contains(f) && has(f));
+    let mut full: Vec<&PathBuf> = files.iter().filter(|f| !recording && !is_live(f) && has(f)).collect();
+    full.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+    let main = asked.or_else(|| full.last().map(|f| (*f).clone())).or_else(|| files.iter().filter(|f| is_live(f)).find(|f| has(f)).cloned());
+    let Some(main) = main else {
+        let mut seen: Vec<String> = files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).flat_map(|t| speaker_lines(&t).into_iter().map(|l| l.1)).collect();
+        seen.sort();
+        seen.dedup();
+        return Err(format!(
+            "Não achei \"{from}\" nos textos de {}. Nomes que lá estão: {}.",
+            mix.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            if seen.is_empty() { "nenhum".into() } else { seen.join(", ") }
+        ));
+    };
+    // A impressão da voz, tirada das falas dela (antes de trocar o nome).
+    let canal = text_arg("canal").to_lowercase();
+    let source = if canal.starts_with("on") || (canal.is_empty() && from.starts_with("Online")) {
+        Source::System
+    } else if canal.is_empty() && !from.starts_with("Sala") && from != owner_name() && channel_audio(&mix, Source::Mic).is_none() {
+        Source::System
+    } else {
+        Source::Mic
+    };
+    let audio = channel_audio(&mix, source);
+    let lines = std::fs::read_to_string(&main).map(|t| speaker_lines(&t)).unwrap_or_default();
+    let print = audio.as_ref().and_then(|a| crate::voz::prints_of(a, &[ranges_of(&lines, &from)]).pop().flatten());
+    let mut changed = rewrite(&main, &from, &to);
+    let threshold = crate::voz::same_voice_threshold();
+    // Os outros textos da mesma reunião: troca-se pela voz, não pelo número (a "Pessoa 2" ao
+    // vivo pode ser a "Pessoa 1" da transcrição completa).
+    if let (Some(print), Some(audio)) = (&print, &audio) {
+        let prefix = if source == Source::Mic { "Sala" } else { "Online" };
+        for f in files.iter().filter(|f| **f != main) {
+            let other = std::fs::read_to_string(f).map(|t| speaker_lines(&t)).unwrap_or_default();
+            let mut whos: Vec<String> = other.iter().map(|l| l.1.clone()).filter(|w| is_numbered(w) && w.starts_with(prefix)).collect();
+            whos.sort();
+            whos.dedup();
+            let groups: Vec<Vec<(f64, f64)>> = whos.iter().map(|w| ranges_of(&other, w)).collect();
+            let best = whos
+                .iter()
+                .zip(crate::voz::prints_of(audio, &groups))
+                .filter_map(|(w, e)| Some((crate::voz::cosine(&e?, print), w)))
+                .filter(|(s, _)| *s >= threshold)
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, w)) = best {
+                changed += rewrite(f, w, &to);
+            }
+        }
+    }
+    let mut msg = format!("Troquei \"{from}\" por \"{to}\" em {changed} linhas.");
+    if args.get("guardar").and_then(Value::as_bool) == Some(false) {
+        msg.push_str(" Não guardei a voz (guardar=false).");
+    } else if let Some(print) = print {
+        let mut known = crate::voz::load_known(&p.own);
+        crate::voz::upsert_known(&mut known, &to, print, threshold);
+        match crate::voz::save_known(&p.own, &known) {
+            Ok(()) => msg.push_str(&format!(
+                " Guardei a voz: nas próximas falas e reuniões ela aparece como \"{to}\". Para apagar: esquecer_voz. Guarde a voz de outra pessoa só com o consentimento dela."
+            )),
+            Err(e) => msg.push_str(&format!(" Não consegui guardar a voz: {e}.")),
+        }
+    } else {
+        msg.push_str(" Não guardei a voz: não há áudio desse canal ou há menos de 2,5 s de fala dela.");
+    }
+    Ok(msg)
+}
+
+/// Apaga uma voz guardada. Sem nome, lista as que há.
+pub fn forget_voice(p: &Paths, args: &Value) -> Result<String, String> {
+    let name = args.get("nome").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let mut known = crate::voz::load_known(&p.own);
+    let names = |k: &[crate::voz::Known]| if k.is_empty() { "nenhuma".to_string() } else { k.iter().map(|k| k.name.clone()).collect::<Vec<_>>().join(", ") };
+    if name.is_empty() {
+        return Ok(format!("Vozes guardadas: {}. Para apagar uma: esquecer_voz com nome.", names(&known)));
+    }
+    let before = known.len();
+    known.retain(|k| k.name.to_lowercase() != name.to_lowercase());
+    if known.len() == before {
+        return Err(format!("Não há voz guardada com o nome \"{name}\". Guardadas: {}.", names(&known)));
+    }
+    crate::voz::save_known(&p.own, &known).map_err(|e| e.to_string())?;
+    Ok(format!("Apaguei a voz de \"{name}\". Guardadas: {}.", names(&known)))
+}
+
 /// Formatos que o `whisper-cli` lê sem o FFmpeg.
 pub fn audio_ok(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["wav", "mp3", "flac", "ogg"].contains(&e.to_ascii_lowercase().as_str()))
@@ -590,7 +821,8 @@ fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String,
     if let Some(c) = mic {
         match diarize_room(p, &c.wav) {
             Ok((segs, owner)) => {
-                let labels = label::label_room(&segs, owner.as_deref(), &owner_name());
+                let mut labels = label::label_room(&segs, owner.as_deref(), &owner_name());
+                apply_known(p, &c.wav, &segs, &mut labels);
                 sides.push(Side { wav: c.wav.clone(), segs, labels, room: true });
             }
             Err(e) => notes.push(format!("sem separação de vozes na sala ({e})")),
@@ -599,7 +831,8 @@ fn process(p: &Paths, done: &Finished, samples: &[NameSample]) -> Result<String,
     if let Some(c) = sys {
         match diarize::run(&c.wav) {
             Ok(segs) => {
-                let labels = label::label_online(&segs, samples);
+                let mut labels = label::label_online(&segs, samples);
+                apply_known(p, &c.wav, &segs, &mut labels);
                 sides.push(Side { wav: c.wav.clone(), segs, labels, room: false });
             }
             Err(e) => notes.push(format!("sem separação de vozes online ({e})")),
@@ -687,6 +920,49 @@ fn whole_file(done: &Finished, txt: &Path, sides: &[Side], samples: &[NameSample
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn naming_a_voice_rewrites_only_that_speaker_and_voices_can_be_forgotten() {
+        let text = "[00:00] Dono: Olá.\n[00:04] Sala – Pessoa 2: Eu trouxe: os números.\n(Aviso: microfone fraco.)\n[00:30] Sala – Pessoa 21: Outra.\n[1:00:05] Sala – Pessoa 2: Fim.\n";
+        let lines = speaker_lines(text);
+        assert_eq!(lines.iter().map(|l| l.0).collect::<Vec<_>>(), vec![0.0, 4.0, 30.0, 3605.0]);
+        // Do início da fala até à linha seguinte (máx. 20 s); a última: 15 s.
+        assert_eq!(ranges_of(&lines, "Sala – Pessoa 2"), vec![(4.0, 24.0), (3605.0, 3620.0)]);
+        assert_eq!(ranges_of(&lines, "Dono"), vec![(0.0, 4.0)]);
+        let (new, n) = rename_in(text, "Sala – Pessoa 2", "Maria");
+        assert_eq!(n, 2, "a Pessoa 21 não é a Pessoa 2");
+        assert_eq!(new, text.replace("Sala – Pessoa 2:", "Maria:"));
+        assert!(new.contains("Maria: Eu trouxe: os números.") && new.contains("Sala – Pessoa 21: Outra."));
+        for (w, ok) in [("Sala – Pessoa 2", true), ("Online – Pessoa 10", true), ("Sala – Pessoa ", false), ("Maria", false), ("Sala", false)] {
+            assert_eq!(is_numbered(w), ok, "caso: {w}");
+        }
+        for (w, ok) in [("Maria Silva", true), ("", false), ("a:b", false), ("a]b", false), ("a\nb", false), ("..\\x", false)] {
+            assert_eq!(valid_who(w), ok, "caso: {w:?}");
+        }
+        // A ferramenta: troca no texto da reunião pedida; sem áudio, não guarda a voz e di-lo.
+        let p = Paths::for_test("nomear");
+        std::fs::create_dir_all(&p.own).unwrap();
+        std::fs::write(p.own.join("Reunião A.txt"), text).unwrap();
+        std::fs::write(p.own.join("Reunião A (2).txt"), text).unwrap();
+        std::fs::write(p.own.join("Reunião AB.txt"), text).unwrap();
+        let r = name_voice(&p, &json!({"de": "Sala – Pessoa 2", "para": "Maria", "reuniao": "Reunião A (2).txt"})).unwrap();
+        assert!(r.contains("em 2 linhas") && r.contains("Não guardei a voz"), "{r}");
+        assert!(std::fs::read_to_string(p.own.join("Reunião A (2).txt")).unwrap().contains("[00:04] Maria:"));
+        assert_eq!(std::fs::read_to_string(p.own.join("Reunião A.txt")).unwrap(), text, "o outro texto só muda pela voz (sem áudio: não muda)");
+        assert_eq!(std::fs::read_to_string(p.own.join("Reunião AB.txt")).unwrap(), text, "outra reunião: intocada");
+        let e = name_voice(&p, &json!({"de": "Sala – Pessoa 9", "para": "Rui", "reuniao": "Reunião A.txt"})).unwrap_err();
+        assert!(e.contains("Não achei") && e.contains("Dono") && e.contains("Maria"), "{e}");
+        assert!(name_voice(&p, &json!({"de": "Dono", "para": "x", "reuniao": "..\\fora.txt"})).unwrap_err().contains("só o nome"));
+        assert!(name_voice(&p, &json!({"de": "Dono", "para": "a:b"})).unwrap_err().contains("Indique de"));
+        // Esquecer: lista, apaga pelo nome (sem olhar a maiúsculas), recusa quem não existe.
+        let k = |n: &str| crate::voz::Known { name: n.into(), print: vec![0.5; 16] };
+        crate::voz::save_known(&p.own, &[k("Maria"), k("Rui")]).unwrap();
+        assert!(forget_voice(&p, &json!({})).unwrap().contains("Maria, Rui"));
+        assert!(forget_voice(&p, &json!({"nome": "maria"})).unwrap().contains("Guardadas: Rui"));
+        assert!(forget_voice(&p, &json!({"nome": "Ana"})).unwrap_err().contains("Não há voz"));
+        assert_eq!(crate::voz::load_known(&p.own).len(), 1);
+        let _ = std::fs::remove_dir_all(&p.own);
+    }
 
     #[test]
     fn generic_tools_validate_before_recording() {

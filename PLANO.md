@@ -152,3 +152,19 @@ Por bocado e por canal: separação de vozes → impressão de voz de cada trech
 - Atraso de 15 a 30 s (tamanho do bocado), mais o tempo de tratar.
 - Falas curtas e pessoas a falar ao mesmo tempo saem mal atribuídas ao vivo.
 - Medido só com vozes sintéticas. Vozes reais no mesmo microfone são mais parecidas entre si.
+
+## Fase 7: dar nome a uma voz e lembrar-se dela (pedido de 03/12/2026)
+
+Pedido do Eduardo (foto de outra sessão): depois de dizer quem é a "Sala – Pessoa 2", a ferramenta troca o nome sozinha e reconhece essa voz nas reuniões seguintes.
+
+- [x] 1. `vozes.json` na pasta das gravações: nome + impressão de voz (`voz.rs`: `Known`, `load_known`, `save_known`, `upsert_known`, `best_known`).
+- [x] 2. Galeria com nomes (`sync_known`, `who`): a voz conhecida aparece pelo nome; "Pessoa N" conta só as vozes sem nome. A voz do dono (`minha-voz.wav`) é uma voz com nome como as outras.
+- [x] 3. Ferramenta `nomear_voz` (`de`, `para`, `guardar`, `canal`, `reuniao`). No texto principal troca pelo nome; nos outros textos da mesma reunião troca pela voz.
+- [x] 4. Durante a gravação, as linhas seguintes saem com o nome novo: a thread ao vivo relê o `vozes.json` quando ele muda. **Testado só por teste unitário** (`sync_known`), não numa gravação real.
+- [x] 5. Transcrição completa: vozes conhecidas saem com o nome (`apply_known`).
+- [x] 6. Ferramenta `esquecer_voz`.
+- [x] 7. Teste integral, passos 17 a 20: 22 de 22 passos OK. README. Release 0.8.0.
+
+Prova do medidor: uma voz diferente da guardada nunca recebe o nome guardado.
+
+Por testar: nomear uma voz a meio de uma gravação real; vozes reais (só medi com vozes sintéticas).

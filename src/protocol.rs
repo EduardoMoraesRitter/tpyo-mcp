@@ -83,6 +83,8 @@ mod tests {
                 "abrir_painel_ao_vivo",
                 "ler_ao_vivo",
                 "registar_minha_voz",
+                "nomear_voz",
+                "esquecer_voz",
                 "transcrever",
                 "listar_reunioes",
                 "ler_transcricao",

@@ -244,6 +244,33 @@ try {
     } else {
         Skip '16. ao vivo: duas vozes' 'só uma voz neste PC: não há duas pessoas para separar'
     }
+
+    # 17-20: dar nome a uma voz e reconhecê-la noutra reunião (sem som).
+    if ($duas) {
+        # A transcrição do passo 13 tem "Online – Pessoa 1, 2, 1": a 2 passa a chamar-se "Bruno Teste".
+        $r = Tool 'nomear_voz' @{ de = 'Online – Pessoa 2'; para = 'Bruno Teste'; reuniao = $job.transcricao }
+        $read = Tool 'ler_transcricao' @{ nome = $job.transcricao }
+        Check '17. nomear_voz troca o nome e guarda a voz' ((-not $r.Error) -and $r.Text -match 'Guardei a voz' -and $read.Text -match '\] Bruno Teste:' -and $read.Text -notmatch 'Pessoa 2:') $r.Text
+        # Segunda reunião, por outra ordem (B, A, B): a voz guardada sai com o nome; a outra, não.
+        $buf = New-Object System.Collections.Generic.List[byte]
+        foreach ($x in @($pb1, $pa2, $pb1)) { $buf.AddRange([byte[]]$x); $buf.AddRange([byte[]]$sil) }
+        WriteWav "$tmp\Segunda reuniao.wav" $buf.ToArray(); Copy-Item "$tmp\Segunda reuniao.wav" "$tmp\Segunda reuniao.sistema.wav"
+        $r = Tool 'transcrever' @{ caminho = "$tmp\Segunda reuniao.wav" }
+        $job2 = WaitTranscription 900
+        $read = Tool 'ler_transcricao' @{ nome = $job2.transcricao }
+        $who = @([regex]::Matches($read.Text, '\] ([^:]+):') | ForEach-Object { $_.Groups[1].Value })
+        Check '18. outra reunião: a voz guardada sai com o nome' ($who.Count -eq 3 -and $who[0] -eq 'Bruno Teste' -and $who[2] -eq 'Bruno Teste' -and $who[1] -match 'Pessoa') ($who -join ', ')
+        # Ao vivo também, e a outra voz nunca recebe o nome guardado (prova do medidor).
+        $env:TPYO_MCP_DIR = $tmp
+        $out = & $Exe --simular-ao-vivo "$tmp\vivo-duas-vozes.wav" sistema 2>$null
+        $env:TPYO_MCP_DIR = $null
+        $seq = @(); foreach ($l in $out) { if ($l -match '\] (.+?): ') { $w = $(if ($Matches[1] -match 'Pessoa') { 'P' } elseif ($Matches[1] -eq 'Bruno Teste') { 'B' } else { '?' }); if ($seq.Count -eq 0 -or $seq[-1] -ne $w) { $seq += $w } } }
+        Check '19. ao vivo: Pessoa, Bruno, Pessoa, Bruno' (($seq -join ',') -eq 'P,B,P,B') ($seq -join ',')
+        $r = Tool 'esquecer_voz' @{ nome = 'Bruno Teste' }
+        Check '20. esquecer_voz apaga a voz' ((-not $r.Error) -and $r.Text -match 'Guardadas: nenhuma') $r.Text
+    } else {
+        Skip '17-20. nomear e reconhecer uma voz' 'só uma voz neste PC: não há duas pessoas para separar'
+    }
 }
 finally {
     try { $stdin.Close(); $proc.WaitForExit(10000) | Out-Null } catch {}
