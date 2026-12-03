@@ -96,8 +96,17 @@ fn handle(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let Ok(clone) = stream.try_clone() else { return };
     let mut line = String::new();
-    if BufReader::new(clone).read_line(&mut line).is_err() {
+    let mut reader = BufReader::new(clone);
+    if reader.read_line(&mut line).is_err() {
         return;
+    }
+    // Lê os cabeçalhos até à linha vazia (no máximo 100): fechar a ligação com dados por ler
+    // faz o Windows cortá-la, e o navegador fica sem a resposta.
+    for _ in 0..100 {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+            break;
+        }
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -119,6 +128,10 @@ fn handle(mut stream: TcpStream) {
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+    // Fecho ordenado: primeiro a escrita, depois espera que o outro lado feche.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::Read::read(&mut stream, &mut [0u8; 64]);
 }
 
 #[cfg(test)]
@@ -130,7 +143,8 @@ mod tests {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.write_all(request.as_bytes()).unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        // Um corte da ligação depois da resposta não conta: vale o que chegou.
+        let _ = s.read_to_string(&mut out);
         out
     }
 

@@ -5,13 +5,18 @@
 //! salta bocados sem voz (o Whisper inventa frases no silêncio), transcreve e acrescenta
 //! `[mm:ss] Nome: texto` ao `<gravação>.ao-vivo.txt`.
 //!
-//! O nome ao vivo é provisório: online, o que o Teams mostra a falar nesse momento; na sala,
-//! "Sala". Os nomes certos (timbre, voz do dono) vêm na transcrição completa, depois de parar.
+//! Quem fala (versão 0.7.0): cada bocado passa pelo separador de vozes (`voz.rs`), que dá os
+//! turnos de cada voz com o mesmo número de um bocado para o outro. Na sala: o dono pelo nome e
+//! "Sala – Pessoa N". Online: o nome que o Teams mostra nesse momento; a voz fica ligada a esse
+//! nome daí em diante; sem nome, "Online – Pessoa N". Se o separador falhar ou a transcrição
+//! estiver atrasada, a linha sai só com "Sala"/"Online". A versão certa continua a ser a
+//! transcrição completa, depois de parar.
 
 use crate::audio::{RATE, Source, wav_header};
 use crate::label::{NameSample, clock, name_at};
 use crate::names_bridge::Shared;
 use crate::whisper::Line;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +48,73 @@ pub fn warning() -> Option<String> {
 
 /// Transcreve um `.wav` 16 kHz mono e devolve as frases (tempos relativos ao início dele).
 pub type Transcriber = Box<dyn Fn(&Path) -> Result<Vec<Line>, String> + Send>;
+
+/// Um turno de uma voz num bocado (segundos desde o início do bocado). `voice` é o número da
+/// voz na reunião; `label` é o nome dela só pelo timbre.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    pub start: f64,
+    pub end: f64,
+    pub voice: usize,
+    pub label: String,
+}
+
+/// Separa as vozes de um bocado (`.wav` 16 kHz mono). `None` se não deu.
+pub type Separator = Box<dyn FnMut(Source, &Path) -> Option<Vec<Turn>> + Send>;
+
+/// Transcreve vários `.wav` (um por turno; o mais longo tem os segundos dados) e devolve o
+/// texto de cada um, pela ordem.
+pub type ManyTranscriber = Box<dyn Fn(&[PathBuf], f64) -> Result<Vec<String>, String> + Send>;
+
+/// O que a fase ao vivo usa para transformar áudio em linhas.
+pub struct Engines {
+    /// O bocado inteiro (quando não há separação de vozes).
+    pub one: Transcriber,
+    /// Turno a turno (quando há): cada voz à parte, para o Whisper não saltar falas.
+    pub many: ManyTranscriber,
+    pub separator: Option<Separator>,
+}
+
+/// Junta turnos seguidos da mesma voz (pausa até 1 s) em turnos de até 30 s.
+pub fn merge_turns(turns: &[Turn]) -> Vec<Turn> {
+    let mut sorted: Vec<&Turn> = turns.iter().collect();
+    sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut out: Vec<Turn> = Vec::new();
+    for t in sorted {
+        match out.last_mut() {
+            Some(l) if l.voice == t.voice && t.start - l.end <= 1.0 && t.end - l.start <= 30.0 => l.end = l.end.max(t.end),
+            _ => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// Com mais atraso do que isto, salta a separação de vozes: o texto não pode ficar para trás.
+const MAX_LAG: usize = 45 * SR;
+
+/// Os nomes que o Teams já mostrou enquanto cada voz online falava (voz -> nome -> vezes).
+pub type Bound = HashMap<usize, HashMap<String, u32>>;
+
+/// Quem disse uma frase ao vivo. Online: o nome do Teams nesse momento manda, e fica ligado à
+/// voz; sem nome no ecrã, vale o nome já ligado a essa voz; senão o do timbre.
+pub fn live_who(source: Source, names: &[NameSample], from: f64, to: f64, turn: Option<&Turn>, bound: &mut Bound) -> String {
+    match (source, turn) {
+        (Source::Mic, Some(t)) => t.label.clone(),
+        (Source::Mic, None) => "Sala".into(),
+        (Source::System, turn) => match (name_at(names, from, to), turn) {
+            (Some(n), Some(t)) => {
+                *bound.entry(t.voice).or_default().entry(n.clone()).or_insert(0) += 1;
+                n
+            }
+            (Some(n), None) => n,
+            (None, Some(t)) => bound
+                .get(&t.voice)
+                .and_then(|m| m.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(n, _)| n.clone()))
+                .unwrap_or_else(|| t.label.clone()),
+            (None, None) => "Online".into(),
+        },
+    }
+}
 
 fn rms(s: &[i16]) -> f64 {
     if s.is_empty() {
@@ -94,14 +166,6 @@ pub fn line_text(at: f64, who: &str, text: &str) -> String {
     format!("[{}] {who}: {}\n", clock(at), text.trim())
 }
 
-/// Nome ao vivo de uma frase.
-pub fn live_name(source: Source, names: &[NameSample], from: f64, to: f64) -> String {
-    match source {
-        Source::Mic => "Sala".into(),
-        Source::System => name_at(names, from, to).unwrap_or_else(|| "Online".into()),
-    }
-}
-
 /// Lê amostras de `raw` a partir de `pos` (até `max`). O ficheiro está a ser escrito.
 fn read_from(raw: &Path, pos: usize, max: usize) -> Vec<i16> {
     let Ok(mut f) = std::fs::File::open(raw) else { return Vec::new() };
@@ -121,6 +185,8 @@ struct Channel {
     peak: f64,
     /// O aviso de microfone fraco já foi escrito?
     warned: bool,
+    /// Nomes do Teams ligados a cada voz deste canal.
+    bound: Bound,
 }
 
 /// A transcrição ao vivo a correr.
@@ -137,7 +203,7 @@ impl LiveTranscript {
         file: PathBuf,
         names: Shared,
         prepare: Box<dyn FnOnce() -> Result<(), String> + Send>,
-        transcriber: Transcriber,
+        mut engines: Engines,
     ) -> LiveTranscript {
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut w) = WARNING.lock() {
@@ -156,11 +222,11 @@ impl LiveTranscript {
                 let tmp = std::env::temp_dir().join(format!("tpyo-mcp-ao-vivo-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&tmp);
                 let mut chans: Vec<Channel> =
-                    raws.into_iter().map(|(source, raw)| Channel { source, raw, pos: 0, peak: 0.0, warned: false }).collect();
+                    raws.into_iter().map(|(source, raw)| Channel { source, raw, pos: 0, peak: 0.0, warned: false, bound: Bound::new() }).collect();
                 loop {
                     let last = st.load(Ordering::SeqCst);
                     for c in chans.iter_mut() {
-                        step(c, last, &tmp, &f, &names, &transcriber, &ln);
+                        step(c, last, &tmp, &f, &names, &mut engines, &ln);
                     }
                     if last {
                         break;
@@ -193,7 +259,15 @@ impl LiveTranscript {
 }
 
 /// Uma volta num canal: se há áudio suficiente, transcreve um bocado e escreve as linhas.
-fn step(c: &mut Channel, last: bool, tmp: &Path, out: &Path, names: &Shared, transcriber: &Transcriber, lines: &AtomicUsize) {
+fn step(
+    c: &mut Channel,
+    last: bool,
+    tmp: &Path,
+    out: &Path,
+    names: &Shared,
+    engines: &mut Engines,
+    lines: &AtomicUsize,
+) {
     // Ao parar pode haver mais do que um bocado por transcrever.
     loop {
         let chunk = read_from(&c.raw, c.pos, MAX_CHUNK);
@@ -221,19 +295,76 @@ fn step(c: &mut Channel, last: bool, tmp: &Path, out: &Path, names: &Shared, tra
             let mut b = wav_header(piece.len() as u32).to_vec();
             b.extend(piece.iter().flat_map(|s| s.to_le_bytes()));
             if std::fs::write(&wav, b).is_ok() {
-                if let Ok(found) = transcriber(&wav) {
-                    let snapshot: Vec<NameSample> = names.lock().map(|v| v.clone()).unwrap_or_default();
-                    let mut text = String::new();
-                    // Sem as frases que o Whisper inventa em silêncio ou em música ("(upbeat music)").
-                    for l in found.iter().filter(|l| !l.text.trim().is_empty() && !crate::whisper::is_noise(&l.text)) {
-                        let (a, b) = (start + l.start, start + l.end);
-                        text.push_str(&line_text(a, &live_name(c.source, &snapshot, a, b), &l.text));
-                        lines.fetch_add(1, Ordering::SeqCst);
+                let snapshot: Vec<NameSample> = names.lock().map(|v| v.clone()).unwrap_or_default();
+                // Quem fala: só se a transcrição não estiver atrasada.
+                let lag = std::fs::metadata(&c.raw).map(|m| (m.len() / 2) as usize).unwrap_or(0).saturating_sub(c.pos);
+                let debug = std::env::var_os("TPYO_MCP_DEBUG_VOZES").is_some();
+                let t0 = Instant::now();
+                let turns = match &mut engines.separator {
+                    Some(sep) if lag <= MAX_LAG => merge_turns(&sep(c.source, &wav).unwrap_or_default()),
+                    _ => Vec::new(),
+                };
+                let t_sep = t0.elapsed();
+                let mut text = String::new();
+                // Com as vozes separadas: cada turno é transcrito à parte e leva o nome da sua voz.
+                // Uma só voz no bocado (o caso comum): transcreve-se de uma vez, que é mais barato.
+                let single = turns.first().filter(|f| turns.iter().all(|t| t.voice == f.voice)).cloned();
+                let mut by_turn = false;
+                if single.is_none() && !turns.is_empty() {
+                    let mut files = Vec::new();
+                    for (i, t) in turns.iter().enumerate() {
+                        // 0,2 s de folga de cada lado, para não cortar a primeira e a última sílaba.
+                        let a = ((t.start - 0.2).max(0.0) * SR as f64) as usize;
+                        let b = (((t.end + 0.2) * SR as f64) as usize).min(piece.len());
+                        let f = tmp.join(format!("{}-{}-t{i}.wav", c.source.word(), c.pos));
+                        let part = if a < b { &piece[a..b] } else { &piece[0..0] };
+                        let mut bytes = wav_header(part.len() as u32).to_vec();
+                        bytes.extend(part.iter().flat_map(|s| s.to_le_bytes()));
+                        let _ = std::fs::write(&f, bytes);
+                        files.push(f);
                     }
-                    if !text.is_empty() {
-                        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(out) {
-                            let _ = f.write_all(text.as_bytes());
+                    let longest = turns.iter().map(|t| t.end - t.start + 0.4).fold(0.0_f64, f64::max);
+                    if let Ok(texts) = (engines.many)(&files, longest) {
+                        by_turn = true;
+                        for (t, said) in turns.iter().zip(texts) {
+                            // Sem as frases que o Whisper inventa em silêncio ou em música.
+                            if said.trim().is_empty() || crate::whisper::is_noise(&said) {
+                                continue;
+                            }
+                            let (a, b) = (start + t.start, start + t.end);
+                            let who = live_who(c.source, &snapshot, a, b, Some(t), &mut c.bound);
+                            text.push_str(&line_text(a, &who, &said));
+                            lines.fetch_add(1, Ordering::SeqCst);
                         }
+                    }
+                    for f in files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                // Sem separação (ou se ela falhou): o bocado inteiro, com "Sala"/"Online" ou o nome do Teams.
+                if !by_turn {
+                    if let Ok(found) = (engines.one)(&wav) {
+                        for l in found.iter().filter(|l| !l.text.trim().is_empty() && !crate::whisper::is_noise(&l.text)) {
+                            let (a, b) = (start + l.start, start + l.end);
+                            let who = live_who(c.source, &snapshot, a, b, single.as_ref(), &mut c.bound);
+                            text.push_str(&line_text(a, &who, &l.text));
+                            lines.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                if debug {
+                    // Só tempos e contagens (sem nomes nem texto).
+                    eprintln!(
+                        "tpyo-mcp: bocado de {:.1} s: separar {:.1} s, transcrever {:.1} s, {} turnos",
+                        piece.len() as f64 / SR as f64,
+                        t_sep.as_secs_f64(),
+                        (t0.elapsed() - t_sep).as_secs_f64(),
+                        turns.len()
+                    );
+                }
+                if !text.is_empty() {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(out) {
+                        let _ = f.write_all(text.as_bytes());
                     }
                 }
                 let _ = std::fs::remove_file(&wav);
@@ -279,9 +410,18 @@ mod tests {
         assert!(!has_voice(&hum), "zumbido constante não é fala");
         // Nomes ao vivo: online pelo Teams naquele momento; sala sempre "Sala".
         let names = vec![NameSample { at: 31.0, names: vec!["Ana".into()] }, NameSample { at: 31.8, names: vec!["Ana".into()] }];
-        assert_eq!(live_name(Source::System, &names, 30.0, 33.0), "Ana");
-        assert_eq!(live_name(Source::System, &names, 50.0, 53.0), "Online");
-        assert_eq!(live_name(Source::Mic, &names, 30.0, 33.0), "Sala");
+        let mut bound = Bound::new();
+        assert_eq!(live_who(Source::System, &names, 30.0, 33.0, None, &mut bound), "Ana");
+        assert_eq!(live_who(Source::System, &names, 50.0, 53.0, None, &mut bound), "Online");
+        assert_eq!(live_who(Source::Mic, &names, 30.0, 33.0, None, &mut bound), "Sala");
+        // Com as vozes separadas: a sala pelo timbre; online, o nome do Teams fica ligado à voz.
+        let t = |a: f64, b: f64, voice: usize, label: &str| Turn { start: a, end: b, voice, label: label.into() };
+        let turns = vec![t(0.0, 4.0, 0, "Online – Pessoa 1"), t(4.0, 9.0, 1, "Online – Pessoa 2"), t(9.0, 10.0, 0, "Online – Pessoa 1")];
+        assert_eq!(live_who(Source::Mic, &names, 0.0, 1.0, Some(&t(0.0, 1.0, 0, "Edu")), &mut bound), "Edu");
+        assert_eq!(live_who(Source::System, &names, 50.0, 53.0, Some(&turns[1]), &mut bound), "Online – Pessoa 2", "sem nome ainda");
+        assert_eq!(live_who(Source::System, &names, 30.0, 33.0, Some(&turns[1]), &mut bound), "Ana", "o Teams mostra a Ana");
+        assert_eq!(live_who(Source::System, &names, 50.0, 53.0, Some(&turns[1]), &mut bound), "Ana", "a voz 2 ficou ligada à Ana");
+        assert_eq!(live_who(Source::System, &names, 50.0, 53.0, Some(&turns[0]), &mut bound), "Online – Pessoa 1", "a outra voz não");
         assert_eq!(line_text(65.0, "Ana", " Bom dia. "), "[01:05] Ana: Bom dia.\n");
     }
 
@@ -306,7 +446,16 @@ mod tests {
             let n = c2.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(vec![Line { start: 1.0, end: 4.0, text: format!("frase {n}") }])
         });
-        let live = LiveTranscript::start(vec![(Source::System, raw.clone())], out.clone(), shared, Box::new(|| Ok(())), fake);
+        // Separador falso: só no segundo bocado, duas vozes (a 2 e a 1, por esta ordem no tempo).
+        let seen = Arc::new(AtomicUsize::new(0));
+        let s2 = seen.clone();
+        let sep: Separator = Box::new(move |_src, _wav: &Path| {
+            let t = |a: f64, b: f64, voice: usize| Turn { start: a, end: b, voice, label: format!("Online – Pessoa {}", voice + 1) };
+            (s2.fetch_add(1, Ordering::SeqCst) == 1).then(|| vec![t(0.0, 1.5, 1), t(1.6, 2.4, 1), t(3.0, 5.0, 0)])
+        });
+        let many: ManyTranscriber = Box::new(|files: &[PathBuf], _secs| Ok(files.iter().enumerate().map(|(i, _)| format!("turno {i}")).collect()));
+        let engines = Engines { one: fake, many, separator: Some(sep) };
+        let live = LiveTranscript::start(vec![(Source::System, raw.clone())], out.clone(), shared, Box::new(|| Ok(())), engines);
         let t0 = Instant::now();
         while live.lines.load(Ordering::SeqCst) < 1 && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(50));
@@ -318,8 +467,10 @@ mod tests {
         drop(f);
         live.stop(Duration::from_secs(10));
         let text = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.lines().nth(1).unwrap().ends_with("Online: frase 2"), "sem nome do Teams nessa altura: {text}");
+        // O segundo bocado começa aos 12,5 s: dois turnos (os dois trechos da voz 2 juntam-se), cada um com a sua voz.
+        let got: Vec<&str> = text.lines().skip(1).map(|l| l.split_once("] ").unwrap().1).collect();
+        assert_eq!(got, vec!["Online – Pessoa 2: turno 0", "Online – Pessoa 1: turno 1"], "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "com turnos, o bocado inteiro não é transcrito outra vez");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -203,9 +203,12 @@ const BATCH: usize = 40;
 
 /// Argumentos para transcrever vários ficheiros de uma vez (o modelo carrega uma só vez); o
 /// `whisper-cli` escreve `<ficheiro>.csv` ao lado de cada um.
-pub fn args_many(model: &Path, files: &[std::path::PathBuf], lang: &str, threads: usize) -> Vec<std::ffi::OsString> {
+pub fn args_many(model: &Path, files: &[std::path::PathBuf], lang: &str, threads: usize, audio_ctx: Option<u32>) -> Vec<std::ffi::OsString> {
     let mut v: Vec<std::ffi::OsString> = vec!["-m".into(), model.into(), "-l".into(), lang.into()];
     v.extend(["-ocsv".into(), "-np".into(), "-sns".into(), "-mc".into(), "0".into(), "-t".into(), threads.to_string().into()]);
+    if let Some(ac) = audio_ctx {
+        v.extend(["-ac".into(), ac.to_string().into()]);
+    }
     for f in files {
         v.push("-f".into());
         v.push(f.into());
@@ -213,13 +216,29 @@ pub fn args_many(model: &Path, files: &[std::path::PathBuf], lang: &str, threads
     v
 }
 
+/// A janela de áudio do Whisper para turnos de até `max_secs` (1500 = 30 s). Por omissão o
+/// Whisper trata cada ficheiro como 30 s: um turno de 8 s custava o mesmo que um de 30 s
+/// (medido em 03/12/2026: 8 s por turno). Com a janela à medida, mais 3 s de folga, custa menos.
+pub fn audio_ctx_for(max_secs: f64) -> u32 {
+    (((max_secs + 3.0) * 50.0).ceil() as u32).clamp(384, 1500)
+}
+
 /// Transcreve cada ficheiro (os turnos de cada pessoa). Devolve o texto de cada um, pela ordem.
 pub fn transcribe_many(files: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
+    transcribe_many_with(files, None)
+}
+
+/// Como `transcribe_many`, para turnos curtos (ao vivo): `max_secs` é o turno mais longo.
+pub fn transcribe_short(files: &[std::path::PathBuf], max_secs: f64) -> Result<Vec<String>, String> {
+    transcribe_many_with(files, Some(audio_ctx_for(max_secs)))
+}
+
+fn transcribe_many_with(files: &[std::path::PathBuf], audio_ctx: Option<u32>) -> Result<Vec<String>, String> {
     let (cli, model) = ensure()?;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let mut out = Vec::with_capacity(files.len());
     for chunk in files.chunks(BATCH) {
-        let r = quiet(Command::new(&cli).args(args_many(&model, chunk, &language(), threads)))
+        let r = quiet(Command::new(&cli).args(args_many(&model, chunk, &language(), threads, audio_ctx)))
             .output()
             .map_err(|e| format!("não consegui correr o whisper-cli: {e}"))?;
         if !r.status.success() {
@@ -254,7 +273,11 @@ mod tests {
         assert!(is_noise("(upbeat music)") && is_noise("[música]") && is_noise("♪ la la ♪") && is_noise(""));
         assert!(is_noise("Legendas pela comunidade Amara.org"), "frase inventada conhecida");
         assert!(!is_noise("Bom dia a todos, vamos começar a reunião."));
-        let many = args_many(Path::new("m.bin"), &[PathBuf::from("t1.wav"), PathBuf::from("t2.wav")], "pt", 4);
+        let many = args_many(Path::new("m.bin"), &[PathBuf::from("t1.wav"), PathBuf::from("t2.wav")], "pt", 4, None);
+        assert!(!many.iter().any(|a| a == "-ac"), "na transcrição completa a janela é a normal");
+        let short = args_many(Path::new("m.bin"), &[PathBuf::from("t1.wav")], "pt", 4, Some(audio_ctx_for(8.0)));
+        assert!(short.windows(2).any(|w| w[0] == "-ac" && w[1] == "550"), "8 s + 3 s de folga = 550");
+        assert_eq!((audio_ctx_for(1.0), audio_ctx_for(40.0)), (384, 1500), "nunca abaixo de 384 nem acima de 30 s");
         let many: Vec<String> = many.iter().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(many, ["-m", "m.bin", "-l", "pt", "-ocsv", "-np", "-sns", "-mc", "0", "-t", "4", "-f", "t1.wav", "-f", "t2.wav"]);
         let csv = "start,end,text\n0,3480,\" Bom dia, Pedro.\"\n3480,5000,\" Ele disse \"\"ok\"\".\"\n5000,5100,\"\"\n";

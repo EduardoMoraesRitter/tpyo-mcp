@@ -17,12 +17,25 @@ mod names_bridge;
 mod painel;
 mod protocol;
 mod tools;
+mod voz;
 mod whisper;
 
 use std::io::{BufRead, Write};
 
 fn main() {
+    // Modo auxiliar: tira impressões de voz e sai (ver `voz.rs`).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--impressao") {
+        std::process::exit(voz::helper_main(&args[1..]));
+    }
     let paths = tools::Paths::from_env();
+    match args.first().map(String::as_str) {
+        // Ver no terminal o texto ao vivo da gravação mais recente.
+        Some("--ao-vivo") => std::process::exit(generic::follow_live(&paths)),
+        // Teste sem som da transcrição ao vivo com separação de vozes.
+        Some("--simular-ao-vivo") => std::process::exit(generic::simulate_live(&paths, &args[1..])),
+        _ => {}
+    }
     // As respostas podem chegar fora de ordem (cada uma leva o seu id): a escrita é uma só, com trinco.
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let stdin = std::io::stdin();

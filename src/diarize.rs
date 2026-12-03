@@ -28,6 +28,14 @@ const EMBEDDING_ASSET: Asset = Asset {
 const ALL: [Asset; 3] = [RUNTIME, SEGMENTATION, EMBEDDING_ASSET];
 const EXE: &str = "sherpa-onnx-offline-speaker-diarization.exe";
 const EMBEDDING: &str = "wespeaker_en_voxceleb_resnet34.onnx";
+/// A biblioteca `sherpa-onnx-c-api.dll` e o modelo das impressões de voz (para `voz.rs`), com
+/// caminhos que a biblioteca consegue abrir.
+pub fn c_api() -> Result<(PathBuf, PathBuf), String> {
+    let (_, _, emb) = ensure()?;
+    let dll = find(&root(), &named("sherpa-onnx-c-api.dll")).ok_or("o pacote da separação de vozes não tem a biblioteca c-api")?;
+    Ok((dll, ascii_path(&emb)))
+}
+
 /// A pasta onde ficam os modelos da separação de vozes (o `estado` mostra-a).
 pub fn root() -> PathBuf {
     local(r"tpyo-mcp\diarization")

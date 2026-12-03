@@ -106,44 +106,49 @@ Pedido: "preciso que ele mostre a transcrição durante o processo e também gra
 - [~] 10. Pasta de modelos duplicada (caminho real e virtual da app Claude): não consegui confirmar, porque é o PC do colega. O `estado` agora mostra os caminhos para conferir.
 - [x] 11. Validação do link do Teams: só https, e só domínios da Microsoft; sem utilizador no endereço. Teste com casos que devem falhar.
 - [ ] 12. Testes com som real, com duas vozes e com uma reunião real com várias pessoas: continuam por fazer (precisam de som e de uma reunião real, com autorização).
-## Fase 6: separar as vozes em tempo real (plano de 03/12/2026, à espera do "sim")
+## Fase 6: separar as vozes em tempo real (feito em 03/12/2026, versão 0.7.0)
 
 Pedido do Eduardo: o texto ao vivo já deve dizer quem fala ("Pessoa 1", "Pessoa 2", nomes), sem esperar pelo fim.
 
-### Ideia: a "galeria de vozes"
+### O que ficou
 
-Hoje a separação pelo timbre só corre depois de parar, sobre a gravação inteira. Ao vivo, cada bocado de ~15 s é separado à parte, e o problema é manter a mesma pessoa com o mesmo número de um bocado para o outro. Solução com as ferramentas que já temos (sem download novo):
-
-1. Guardar uma **galeria**: ~5 s da voz de cada pessoa já ouvida (em memória e num `.wav` temporário privado).
-2. Para cada bocado novo: juntar `galeria + bocado` num só áudio e correr a separação (sherpa-onnx, a mesma já instalada).
-3. Cada voz do bocado que cai no mesmo grupo de uma voz da galeria **é essa pessoa**. Voz que não cai em nenhum grupo é **pessoa nova**: ganha número e entra na galeria.
-4. É o mesmo truque que já reconhece a voz do dono (`diarize_room`), que foi testado.
+Por bocado e por canal: separação de vozes → impressão de voz de cada trecho (DLL `sherpa-onnx-c-api`, num processo auxiliar `--impressao`) → galeria das vozes da reunião (cosseno, limiar 0,7) → turnos → Whisper por turno.
 
 | Canal | Galeria começa com | Nome ao vivo |
 |---|---|---|
-| Microfone (sala) | a voz do dono, se registada | "Eduardo", "Sala – Pessoa 1, 2…" |
-| Som do PC (online) | vazia | nome do Teams quando ele mostra; a voz fica ligada a esse nome daí em diante; sem nome: "Online – Pessoa N" |
-
-Quando uma voz ganha nome mais tarde (o Teams mostra "Ana" enquanto a "Pessoa 2" fala), as linhas antigas dessa voz são corrigidas no ficheiro ao vivo e no painel.
+| Microfone (sala) | a voz do dono, se registada | o nome do dono, "Sala – Pessoa 1, 2…" |
+| Som do PC (online) | vazia | nome do Teams quando ele mostra; a voz fica ligada a esse nome; sem nome: "Online – Pessoa N" |
 
 ### Itens
 
-- [ ] 1. Medir primeiro (antes de escrever a função): tempo da separação em `galeria (até 8 vozes × 5 s) + 15 s` e uso de CPU com o Whisper a correr ao mesmo tempo. Teto: a separação de um bocado tem de levar menos de 5 s.
-- [ ] 2. `galeria.rs` (funções puras + testes): escolher os 5 s mais limpos de uma voz; mapear grupos do bocado para pessoas da galeria; criar pessoa nova; limite de 12 vozes por canal.
-- [ ] 3. Ligar ao `live.rs`: por bocado, separar → cortar em turnos → Whisper por turno → linha com o nome. Se a separação falhar ou demorar, a linha sai como hoje ("Sala"/"Online"): o texto nunca fica à espera.
-- [ ] 4. Voz → nome do Teams ao vivo, com correção das linhas antigas; o painel mostra os nomes atualizados.
-- [ ] 5. Testes automáticos com separador falso: mesma pessoa em bocados diferentes mantém o número; pessoa nova ganha número novo; **prova do medidor**: uma só voz em 6 bocados nunca vira 2 pessoas.
-- [ ] 6. Teste integral ao vivo com as duas vozes sintéticas a alternar em 4 bocados: esperado "Pessoa 1, 2, 1, 2" e, com nomes, "Ana, Bruno, Ana, Bruno". Com uma voz só no PC: N/A.
-- [ ] 7. Teste com som (`-ComSom`) e depois numa reunião real, com consentimento. Só então release 0.7.0.
+- [x] 1. Medir primeiro. A ideia inicial (regravar a galeria e separar `galeria + bocado`) levou 9,6 s para 55 s de áudio: acima do teto de 5 s. **Rejeitada.** A alternativa (impressões pela DLL) levou 2,0 s para 12 ficheiros.
+- [x] 2. `voz.rs`: `Gallery` (cosseno, média por voz, máximo de 12 vozes, só trechos de 2,5 s ou mais criam pessoa), `LiveVoices`, auxiliar `--impressao`, leitura do bloco `data` do `.wav`.
+- [x] 3. Ligado ao `live.rs`: `Engines` (bocado inteiro, turno a turno, separador). Com atraso acima de 45 s, salta a separação.
+- [x] 4. Voz → nome do Teams ao vivo (`live_who`, `Bound`). **Não feito:** corrigir as linhas antigas no ficheiro; a transcrição completa já traz os nomes certos.
+- [x] 5. Testes com separador falso; prova do medidor (uma voz em 6 bocados nunca vira 2 pessoas; trecho curto nunca cria pessoa).
+- [x] 6. Teste integral, passos 15 e 16 (sem som, modo `--simular-ao-vivo`): uma voz → "1"; duas vozes → "1,2,1,2". 18 de 18 passos OK.
+- [ ] 7. Teste com som (`-ComSom`) e numa reunião real, com consentimento. Vozes reais podem pedir outro limiar.
 
-### Limites que já se conhecem
+### Medições (03/12/2026, vozes sintéticas Maria e David)
 
-- O atraso continua em 15 a 30 s (é o tamanho do bocado). Baixar para ~8 s é possível, mas a separação erra mais com pouca fala.
-- Falas com menos de ~2 s e pessoas a falar ao mesmo tempo saem mal atribuídas ao vivo; a transcrição completa, no fim, continua a ser a versão certa.
-- Vozes muito parecidas podem juntar-se (limiar 0,6); online, o nome do Teams corrige.
+| O quê | Resultado |
+|---|---|
+| Mesma voz, trechos de 0,7 a 7,5 s | 0,81 a 0,97 |
+| Vozes diferentes | 0,43 a 0,63 |
+| Limiar escolhido | 0,7 |
+| Separação de um bocado de 25 s | 2,7 a 5,0 s |
+| Whisper por turno, sem `-ac` / com `-ac` | 8,0 s / 5,9 s (turno de 9 s) |
+| Bocado de 25 s, tudo | 15 a 17 s (PC com 70% do processador ocupado) |
 
-### Alternativa mais forte, se a galeria não chegar
+### Erros achados no caminho
 
-Usar a biblioteca do sherpa-onnx (DLL `sherpa-onnx-c-api`, que vem no mesmo pacote já baixado) para tirar a "impressão digital" de cada voz e comparar diretamente, sem regravar a galeria. É mais rápido e mais preciso, mas exige ligar o Rust à DLL e novos testes. Fica para depois de medir o item 1 e o 6. Por confirmar: que a DLL vem mesmo no pacote `shared-MT-Release-no-tts` 1.13.8.
+1. O Whisper no bocado inteiro saltou as falas da segunda voz (noutra língua). Correção: um turno por voz.
+2. O agrupamento da separação juntou duas vozes num bocado de 19 s. Correção: a identidade vem da impressão de cada trecho contra a galeria, não do agrupamento.
+3. A "Pessoa 1" era quem tinha o trecho mais longo. Correção: ordem de fala.
+4. Teste do painel falhava 1 vez em 6 (ligação fechada com dados por ler). Correção: ler os cabeçalhos e fechar por ordem.
 
-Teto: 3 rodadas. Se o item 6 não passar em 3 tentativas, parar e relatar.
+### Limites
+
+- Atraso de 15 a 30 s (tamanho do bocado), mais o tempo de tratar.
+- Falas curtas e pessoas a falar ao mesmo tempo saem mal atribuídas ao vivo.
+- Medido só com vozes sintéticas. Vozes reais no mesmo microfone são mais parecidas entre si.

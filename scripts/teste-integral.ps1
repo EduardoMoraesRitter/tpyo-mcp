@@ -159,7 +159,7 @@ try {
     WriteWav "$tmp\sintetica.wav" $all.ToArray()
 
     # 6-8: gravar o som do PC (sem microfone), parar já, transcrição em segundo plano
-    $r = Tool 'gravar_audio' @{ confirmar = $true; microfone = $false }
+    $r = Tool 'gravar_audio' @{ confirmar = $true; microfone = $false; painel = $false }
     Check '6. gravar_audio (som do PC)' (-not $r.Error) $r.Text
     if ($ComSom) {
         # Toca a reunião sintética (~26 s) e confere que o texto aparece ANTES de parar.
@@ -222,6 +222,28 @@ try {
 
     $list = (Tool 'listar_reunioes' @{ limite = 10 }).Text | ConvertFrom-Json
     Check '14. listar_reunioes' ($list.reunioes.Count -ge 2) ("$($list.reunioes.Count) transcrições")
+
+    # 15-16: quem fala, AO VIVO e sem som. O modo --simular-ao-vivo passa um .wav pela transcrição
+    # ao vivo verdadeira (Whisper + separação de vozes), como se fosse o som do PC.
+    function LiveWho([byte[][]]$pieces, [string]$name) {
+        $buf = New-Object System.Collections.Generic.List[byte]
+        foreach ($x in $pieces) { $buf.AddRange([byte[]]$x); $buf.AddRange([byte[]]$sil) }
+        WriteWav "$tmp\$name.wav" $buf.ToArray()
+        $out = & $Exe --simular-ao-vivo "$tmp\$name.wav" sistema 2>$null
+        # Só o número da pessoa de cada linha, sem repetir seguidos: "1,2,1,2".
+        $seq = @(); foreach ($l in $out) { if ($l -match 'Pessoa (\d+):') { if ($seq.Count -eq 0 -or $seq[-1] -ne $Matches[1]) { $seq += $Matches[1] } } }
+        return ($seq -join ',')
+    }
+    $pa1 = Pcm "$tmp\a1.wav"; $pa2 = Pcm "$tmp\a2.wav"; $pb1 = Pcm "$tmp\b1.wav"
+    # Prova do medidor: uma só voz em 4 falas nunca vira 2 pessoas.
+    $one = LiveWho @($pa1, $pa2, $pa1, $pa2) 'vivo-uma-voz'
+    Check '15. ao vivo: uma voz fica uma pessoa' ($one -eq '1') ("pessoas: " + $one)
+    if ($duas) {
+        $two = LiveWho @($pa1, $pb1, $pa2, $pb1) 'vivo-duas-vozes'
+        Check '16. ao vivo: Pessoa 1, 2, 1, 2' ($two -eq '1,2,1,2') ("pessoas: " + $two)
+    } else {
+        Skip '16. ao vivo: duas vozes' 'só uma voz neste PC: não há duas pessoas para separar'
+    }
 }
 finally {
     try { $stdin.Close(); $proc.WaitForExit(10000) | Out-Null } catch {}

@@ -180,6 +180,89 @@ fn live_transcriber() -> crate::live::Transcriber {
     Box::new(|wav: &Path| crate::whisper::transcribe(wav, &wav.with_extension("")))
 }
 
+/// O separador de vozes da fase ao vivo (`TPYO_MCP_VOZES_AO_VIVO=0` desliga-o).
+fn live_separator(p: &Paths) -> Option<crate::live::Separator> {
+    if std::env::var("TPYO_MCP_VOZES_AO_VIVO").is_ok_and(|v| matches!(v.trim(), "0" | "nao" | "não" | "false")) {
+        return None;
+    }
+    let mut voices = crate::voz::LiveVoices::new(Some(owner_sample(p)), owner_name());
+    Some(Box::new(move |source, wav: &Path| voices.turns(source, wav)))
+}
+
+fn live_engines(p: &Paths) -> crate::live::Engines {
+    crate::live::Engines { one: live_transcriber(), many: Box::new(|files: &[PathBuf], secs| crate::whisper::transcribe_short(files, secs)), separator: live_separator(p) }
+}
+
+/// Teste sem som: passa um `.wav` (16 kHz mono) pela transcrição ao vivo, como se fosse o canal
+/// `canal` de uma gravação, e escreve as linhas no stdout. Usa o Whisper e a separação de vozes
+/// verdadeiros. `tpyo-mcp.exe --simular-ao-vivo <wav> [microfone|sistema]`.
+pub fn simulate_live(p: &Paths, args: &[String]) -> i32 {
+    let Some(wav) = args.first().map(PathBuf::from) else {
+        eprintln!("uso: tpyo-mcp --simular-ao-vivo <wav 16 kHz mono> [microfone|sistema]");
+        return 2;
+    };
+    let source = if args.get(1).is_some_and(|a| a.starts_with("mic")) { Source::Mic } else { Source::System };
+    let Some(samples) = std::fs::read(&wav).ok().and_then(|b| crate::voz::wav_samples(&b)) else {
+        eprintln!("não li {}", wav.display());
+        return 1;
+    };
+    let dir = std::env::temp_dir().join(format!("tpyo-mcp-simular-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let (raw, out) = (dir.join("s.raw"), dir.join("s.ao-vivo.txt"));
+    let bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+    if std::fs::write(&raw, bytes).is_err() {
+        return 1;
+    }
+    let live = crate::live::LiveTranscript::start(
+        vec![(source, raw)],
+        out.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+        Box::new(|| crate::whisper::ensure().map(|_| ())),
+        live_engines(p),
+    );
+    live.stop(Duration::from_secs(1800));
+    print!("{}", std::fs::read_to_string(&out).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&dir);
+    0
+}
+
+/// Mostra no terminal a transcrição ao vivo mais recente e segue as linhas novas
+/// (`tpyo-mcp.exe --ao-vivo`). Só lê; sai com Ctrl+C.
+pub fn follow_live(p: &Paths) -> i32 {
+    let newest = || -> Option<PathBuf> {
+        let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&p.own)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.to_string_lossy().ends_with(".ao-vivo.txt"))
+            .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f)))
+            .collect();
+        v.sort();
+        v.pop().map(|x| x.1)
+    };
+    println!("A seguir a transcrição ao vivo em {} (Ctrl+C para sair).", p.own.display());
+    let (mut file, mut shown) = (None::<PathBuf>, 0usize);
+    loop {
+        let now = newest();
+        if now != file {
+            if let Some(f) = &now {
+                println!("--- {} ---", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            }
+            (file, shown) = (now, 0);
+        }
+        if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+            // Só linhas completas (a última pode estar a meio da escrita).
+            let end = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if end > shown && text.is_char_boundary(shown) {
+                print!("{}", &text[shown..end]);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                shown = end;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Abre o painel ao vivo da gravação atual (ou da última) no navegador.
 pub fn open_panel() -> Result<String, String> {
     let (file, _) = LIVE_FILE
@@ -283,8 +366,13 @@ pub fn start(p: &Paths, args: &Value) -> Result<String, String> {
         rec.raws(),
         live_file.clone(),
         shared,
-        Box::new(|| crate::whisper::ensure().map(|_| ())),
-        live_transcriber(),
+        Box::new(|| {
+            crate::whisper::ensure()?;
+            // A separação de vozes também (falhar aqui não impede o texto ao vivo).
+            let _ = crate::diarize::ensure();
+            Ok(())
+        }),
+        live_engines(p),
     );
     if let Ok(mut l) = LIVE_FILE.lock() {
         *l = Some((live_file.clone(), live.lines.clone()));

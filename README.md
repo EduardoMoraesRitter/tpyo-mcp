@@ -41,7 +41,8 @@ A transcrição corre **em segundo plano**: `parar_audio` responde logo, e o `es
 
 **Texto durante a reunião (versão 0.4.0):** enquanto grava, o texto vai aparecendo num ficheiro `<gravação>.ao-vivo.txt`. A cada ~15 s de fala nova, de cada canal, o Whisper transcreve esse bocado e a linha é acrescentada. A ferramenta `ler_ao_vivo` devolve só as linhas novas desde a última leitura (`desde_linha`).
 
-- Os nomes ao vivo são **provisórios**: online, o que o Teams mostra a falar naquele momento; na sala, "Sala". Os nomes certos vêm na transcrição completa, depois de `parar_audio`.
+- **Quem fala, já ao vivo (versão 0.7.0):** cada bocado passa pela separação de vozes. Na sala: o dono pelo nome (se registou a voz) e "Sala – Pessoa 1, 2…". Online: o nome que o Teams mostra nesse momento; a voz fica ligada a esse nome daí em diante; sem nome, "Online – Pessoa 1, 2…". A mesma pessoa mantém o mesmo número durante a reunião.
+- Os nomes ao vivo continuam **provisórios**: a versão certa é a transcrição completa, depois de `parar_audio`. Se o PC não der conta (mais de 45 s de atraso), a linha sai só com "Sala"/"Online", para o texto não ficar para trás.
 - O áudio é cortado num momento de silêncio, para não partir palavras. Bocados sem voz são saltados, porque o Whisper inventa frases no silêncio.
 - O áudio fica sempre guardado (a mistura e cada canal), para poder conferir depois.
 - Na primeira gravação, o texto ao vivo só começa quando os downloads do Whisper e dos modelos acabarem (cerca de 530 MB). O áudio começa a ser gravado logo.
@@ -111,6 +112,37 @@ Variáveis de ambiente (todas opcionais):
 | `TPYO_STATE_DIR` | `%LOCALAPPDATA%\tpyo` | Estado do Tpyo |
 | `TPYO_MEETINGS_DIR` | `%USERPROFILE%\Downloads\Transcrições\Reuniões` | Transcrições do Tpyo |
 
+## Quem fala em tempo real (versão 0.7.0)
+
+Como funciona, por bocado de ~15 s e por canal:
+
+1. A separação de vozes (pyannote) acha os trechos de fala e onde a voz muda.
+2. De cada trecho tira-se a **impressão de voz** (WeSpeaker, pela biblioteca `sherpa-onnx-c-api.dll` que já vem no pacote baixado; sem download novo).
+3. A impressão é comparada com a **galeria** das vozes já ouvidas na reunião. Parecida (0,7 ou mais): é essa pessoa. Diferente, num trecho de 2,5 s ou mais: pessoa nova.
+4. Com mais de uma voz no bocado, cada turno é transcrito à parte, para o Whisper não saltar falas.
+
+Medido em 03/12/2026 com vozes sintéticas: a mesma voz dá 0,81 a 0,97 de semelhança; vozes diferentes dão 0,43 a 0,63. Num PC com 70% do processador ocupado por outros programas, um bocado de 25 s levou 15 a 17 s a tratar.
+
+Ver o texto ao vivo num terminal (além do painel no navegador):
+
+```powershell
+C:\Ferramentas\tpyo-mcp.exe --ao-vivo
+```
+
+Testar sem som, com um `.wav` de 16 kHz mono (passa pela transcrição ao vivo verdadeira):
+
+```powershell
+C:\Ferramentas\tpyo-mcp.exe --simular-ao-vivo reuniao.wav sistema
+```
+
+| Variável | Padrão | Para quê |
+|---|---|---|
+| `TPYO_MCP_LIMIAR_IMPRESSAO` | `0.7` | Semelhança mínima para ser a mesma pessoa. Menor = junta mais; maior = cria mais pessoas |
+| `TPYO_MCP_VOZES_AO_VIVO` | ligado | `0` desliga a separação ao vivo (volta a "Sala"/"Online") |
+| `TPYO_MCP_DEBUG_VOZES` | desligado | Escreve no stderr as semelhanças e os tempos (só números) |
+
+Limites: falas com menos de 2,5 s não criam pessoa nova (ficam com a voz mais parecida); pessoas a falar ao mesmo tempo saem mal atribuídas; falta testar com vozes reais numa reunião.
+
 ## Painel ao vivo no navegador (versão 0.6.0)
 
 Ao começar a gravação, o programa abre no navegador uma página com a transcrição ao vivo, que se atualiza sozinha a cada 2 s. Não precisa de abrir nada: basta a gravação começar. Para não abrir, diga \painel: false\ em `gravar_audio`. Para reabrir depois, a ferramenta \brir_painel_ao_vivo\.
@@ -143,13 +175,13 @@ cargo test
 
 Os testes usam pastas temporárias, um "Tpyo falso" e linhas do tempo de nomes inventadas. Não gravam nada.
 
-**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 14 passos, ~35 s depois dos downloads):
+**Teste integral** (usa o MCP pelo protocolo, como o Claude, num PC sem o Tpyo; 18 passos, ~2 min depois dos downloads):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\teste-integral.ps1 -Exe C:\Ferramentas\tpyo-mcp.exe
 ```
 
-Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Escolhe as vozes instaladas no PC (prefere a Maria e a David; se só houver uma voz, os passos de duas pessoas ficam N/A, sem falhar). `-UmaVoz` força o modo de uma voz só. Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar.
+Grava 6 s do som do PC (sem microfone), monta uma reunião com duas vozes sintéticas do Windows e confere: transcrição em segundo plano, separação de vozes ("Pessoa 1, 2, 1") e nomes ("Ana, Bruno, Ana"). Escolhe as vozes instaladas no PC (prefere a Maria e a David; se só houver uma voz, os passos de duas pessoas ficam N/A, sem falhar). `-UmaVoz` força o modo de uma voz só. Com `-ComSom`, toca essa reunião nas colunas enquanto grava (só quando puder tocar som). Nesse modo, o passo 6b confirma que o texto ao vivo apareceu antes de parar. Os passos 15 e 16 testam quem fala **ao vivo**, sem som: uma voz em 4 falas tem de ficar uma pessoa só, e duas vozes a alternar têm de dar "Pessoa 1, 2, 1, 2".
 
 ## Licença
 
