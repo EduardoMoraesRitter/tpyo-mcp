@@ -182,11 +182,16 @@ Por testar: nomear uma voz a meio de uma gravação real; vozes reais (só medi 
 
 Pedido do Eduardo: "vamos fazer esse teste de 4 falantes e ver se compensa, ele roda junto com o próprio modelo que transcreve" e "pegar a transcrição do episódio do Spotify ou baixar o áudio".
 
-- [ ] 1. Subagente A: achar a transcrição ou o áudio público do episódio (RSS do podcast, não o áudio protegido do Spotify). Áudio fica fora do git em `C:\Users\eduar\tpyo-mcp-testes\spotify\`. Nota em `experimentos/spotify.md`.
-- [ ] 2. Subagente B: projeto de teste `experimentos/sortformer/` com `parakeet-rs` (Streaming Sortformer v2.1 + Multitalker Parakeet 0.6B). Modelos fora do git.
-- [ ] 3. Áudio sintético com 4 vozes (Maria, Daniel, David, Zira), gravado em ficheiro, sem tocar som.
-- [ ] 4. Comparar com o atual (`--simular-ao-vivo`): falantes certos, tempo, memória, qualidade do texto em português.
-- [ ] 5. Repetir no áudio real do podcast (primeiros minutos).
-- [ ] 6. Veredicto: compensa ou não. Resultado em `experimentos/sortformer/RESULTADO.md` e em `pesquisa-modelos.md`.
+- [x] 1. Subagente A: achar a transcrição ou o áudio público do episódio (RSS do podcast, não o áudio protegido do Spotify). Áudio fica fora do git em `C:\Users\eduar\tpyo-mcp-testes\spotify\`. Nota em `experimentos/spotify.md`.
+- [x] 2. Subagente B: projeto de teste `experimentos/sortformer/` com `parakeet-rs` (Streaming Sortformer v2.1 + Multitalker Parakeet 0.6B). Modelos fora do git.
+- [x] 3. Áudio sintético com 4 vozes (Maria, Daniel, David, Zira), gravado em ficheiro, sem tocar som.
+- [x] 4. Comparar com o atual (`--simular-ao-vivo`): falantes certos, tempo, memória, qualidade do texto em português.
+- [x] 5. Repetir no áudio real do podcast (primeiros minutos).
+- [x] 6. Veredicto: compensa ou não. Resultado em `experimentos/sortformer/RESULTADO.md` e em `pesquisa-modelos.md`.
 
 Prova do medidor: o áudio sintético tem 4 vozes conhecidas e turnos com tempos conhecidos; um modelo que diga 2 ou 3 falantes falha.
+
+Resultado (03/12/2026): áudio público pelo RSS (podcast a16z, em inglês). O Sortformer 4spk v2.1 não abriu no parakeet-rs; usado o v3. Nenhum sistema achou as 4 vozes (todos 3). Melhor: Multitalker TDT, 68% do tempo no falante certo e 67% das palavras em português, mas 3,5 GB de memória e não é ao vivo. Atual: 45% e 50%. Veredicto: não trocar o ao vivo; o TDT é candidato só para refazer a reunião depois de gravada. Conferi: o `analisar.py` reproduz os números.
+
+- [ ] 7. Investigar: no podcast real o sistema atual só deu rótulo a 52 s de 300 s (um só falante). Pode ser o salto da separação quando o atraso passa de 45 s (`MAX_LAG`).
+- [ ] 8. Se o Eduardo quiser: testar o TDT como passo de `transcrever` depois da reunião (fora do ao vivo).

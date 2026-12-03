@@ -71,6 +71,10 @@ Nenhum modelo "tudo junto" guarda nomes entre reuniões. Dão "falante 1, 2…".
 
 **Opinião minha:** o candidato mais próximo do que temos é o Streaming Sortformer + Multitalker Parakeet, via `parakeet-rs` (Rust). Antes de trocar, falta saber se fala português e quanto custa no CPU.
 
+### Teste feito (03/12/2026)
+
+Ver `experimentos/sortformer/RESULTADO.md`. Áudio sintético de 4 vozes: Multitalker TDT 68% do tempo no falante certo e 67% das palavras em português (3,5 GB, não é ao vivo); Multitalker streaming só faz inglês; Sortformer v3 sozinho 68% em 5,7 s; atual 45%. Nenhum achou as 4 vozes.
+
 ## Fontes
 
 - Modelos de impressão de voz para o sherpa-onnx: https://huggingface.co/csukuangfj/speaker-embedding-models/tree/main

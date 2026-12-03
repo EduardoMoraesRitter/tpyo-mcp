@@ -1,0 +1,15 @@
+[package]
+name = "sortformer-teste"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "sortformer-teste"
+path = "src/main.rs"
+
+[dependencies]
+parakeet-rs = { git = "https://github.com/altunenes/parakeet-rs", default-features = false, features = ["cpu", "load-dynamic", "sortformer", "multitalker"] }
+
+hound = "3"
+
+[workspace]
