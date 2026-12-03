@@ -145,7 +145,7 @@ Limites: falas com menos de 2,5 s não criam pessoa nova (ficam com a voz mais p
 
 ## Painel ao vivo no navegador (versão 0.6.0)
 
-Ao começar a gravação, o programa abre no navegador uma página com a transcrição ao vivo, que se atualiza sozinha a cada 2 s. Não precisa de abrir nada: basta a gravação começar. Para não abrir, diga \painel: false\ em `gravar_audio`. Para reabrir depois, a ferramenta \brir_painel_ao_vivo\.
+Ao começar a gravação, o programa abre no navegador uma página com a transcrição ao vivo, que se atualiza sozinha a cada 2 s. Não precisa de abrir nada: basta a gravação começar. Para não abrir, diga `painel: false` em `gravar_audio`. Para reabrir depois, a ferramenta `abrir_painel_ao_vivo`.
 
 - O painel só escuta no próprio PC (127.0.0.1). Não aceita caminhos nos pedidos e não altera nada: só mostra o texto.
 - A página fica disponível mesmo depois de parar: mostra a última gravação.
